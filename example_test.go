@@ -34,6 +34,9 @@ func TestExample_00(t *testing.T) {
 	for input.Scan() {
 		words = append(words, input.Text())
 	}
+	if err := input.Err(); err != nil {
+		t.Fatalf("reading testdata/alice.txt failed: %v", err)
+	}
 
 	t.Run("Filter", func(t *testing.T) {
 		count := Of(words...).Parallel().Filter(func(w string) bool {

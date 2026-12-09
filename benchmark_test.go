@@ -606,3 +606,54 @@ func BenchmarkConcat(b *testing.B) {
 		})
 	}
 }
+
+// --- FileLines ---
+
+func BenchmarkFileLines_FilterCount(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		s, err := FileLines("testdata/alice.txt")
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = s.Filter(func(line string) bool { return len(line) > 0 }).Count()
+	}
+}
+
+func BenchmarkFileLines_FindFirst(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		s, err := FileLines("testdata/alice.txt")
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = s.FindFirst()
+	}
+}
+
+// FileLines benchmark results before and after making the sequential
+// FileLines stream iter.Seq based (no goroutines unless Parallel is called).
+//
+// go test -run XXX -bench FileLines -benchmem -count 3
+// goos: darwin, goarch: arm64, cpu: Apple M1
+//
+// Before (channel/goroutine based genericStream):
+//
+//	BenchmarkFileLines_FilterCount-8      481   2731552 ns/op  190203 B/op  2810 allocs/op
+//	BenchmarkFileLines_FilterCount-8      469   2399861 ns/op  190214 B/op  2810 allocs/op
+//	BenchmarkFileLines_FilterCount-8      493   2508084 ns/op  190158 B/op  2809 allocs/op
+//	BenchmarkFileLines_FindFirst-8      20007     53637 ns/op    4927 B/op    11 allocs/op
+//	BenchmarkFileLines_FindFirst-8      26290     45410 ns/op    4918 B/op    11 allocs/op
+//	BenchmarkFileLines_FindFirst-8      24068     49767 ns/op    4920 B/op    11 allocs/op
+//
+// After (iter.Seq based seqStream):
+//
+//	BenchmarkFileLines_FilterCount-8     5616    190734 ns/op  188825 B/op  2805 allocs/op
+//	BenchmarkFileLines_FilterCount-8     7323    167096 ns/op  188824 B/op  2805 allocs/op
+//	BenchmarkFileLines_FilterCount-8     7138    169448 ns/op  188825 B/op  2805 allocs/op
+//	BenchmarkFileLines_FindFirst-8      29017     41627 ns/op    4602 B/op    15 allocs/op
+//	BenchmarkFileLines_FindFirst-8      29865     41144 ns/op    4602 B/op    15 allocs/op
+//	BenchmarkFileLines_FindFirst-8      28797     41607 ns/op    4602 B/op    15 allocs/op
+//
+// FilterCount (reading the whole file) is about 14x faster. FindFirst is
+// dominated by opening and closing the file, so the gain is small.
