@@ -1,0 +1,12 @@
+# Build and test artifacts
+*.test
+*.out
+*.prof
+
+# Local scratch files (commit/PR drafts, editor logs)
+commit.txt
+pr.txt
+vimlog
+
+# Personal Claude Code settings
+.claude/settings.local.json

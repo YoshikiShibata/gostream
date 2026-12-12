@@ -5,11 +5,9 @@ package gostream
 import (
 	"cmp"
 	"math/rand"
-	slices0 "slices"
+	"slices"
 	"testing"
 	"time"
-
-	"golang.org/x/exp/slices"
 )
 
 func TestStream_ForEach(t *testing.T) {
@@ -200,7 +198,7 @@ func TestStream_Peek(t *testing.T) {
 				}
 			}
 
-			slices0.Sort(peeked)
+			slices.Sort(peeked)
 			if !slices.Equal(peeked, want) {
 				t.Errorf("peeked is %v, want %v", peeked, want)
 			}
@@ -326,7 +324,7 @@ func TestStream_Reduce(t *testing.T) {
 				s = s.Parallel()
 			}
 
-			result := Of(data...).Reduce(0, sum[int])
+			result := Of(data...).Reduce(0, func(a, b int) int { return a + b })
 
 			if result != want {
 				t.Errorf("result is %d, want %d", result, want)
@@ -358,7 +356,7 @@ func TestStream_ReduceToOptional(t *testing.T) {
 				s = s.Parallel()
 			}
 
-			result := s.ReduceToOptional(sum[int])
+			result := s.ReduceToOptional(func(a, b int) int { return a + b })
 
 			if result.IsPresent() != tc.present {
 				t.Errorf("result.IsPresent() is %t, want %t",
