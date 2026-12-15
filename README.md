@@ -184,6 +184,24 @@ primes := gostream.RangeClosed[int64](2, 1e6).
     Count()
 ```
 
+Notes on parallel streams:
+
+- `ToSlice` and `FindFirst` return elements in encounter order. A parallel
+  `FindFirst` stops as soon as the first element arrives if no element can
+  have been dropped upstream (only `Map`, `Peek`, `MapMulti`, `Sequential`
+  since `Parallel()`). After a `Filter`, `Distinct`, `Limit`, ... it cannot
+  know which element comes first until it has seen all of them, so it
+  consumes the whole stream: use `FindAny` when any element will do, and
+  `Limit` an infinite stream first.
+- `Limit`, `Skip`, `TakeWhile` and `DropWhile` after `Parallel()` operate on
+  the order in which elements *arrive*, like Java's unordered streams.
+- A parallel stream can be consumed only once. A second operation panics with
+  `"stream has already been operated upon or closed"`.
+- `Close()` on a parallel stream that has not been consumed cancels the
+  pipeline and stops its goroutines (and, for `FileLines`, closes the file).
+- A panic in a function passed to a parallel stream (mapper, predicate, ...)
+  is raised in a pipeline goroutine and terminates the program.
+
 ### Sequential / IsParallel
 
 ```go

@@ -17,20 +17,50 @@ type orderedData[T any] struct {
 	data  T
 }
 
+// genericStream is the channel-based stream implementation used after
+// Parallel(). Each stage runs parallelCount workers. A worker waits for a
+// request from downstream (nextReq), requests an element from upstream
+// (prevReq), receives it (prevData) and sends its result downstream
+// (nextData). When the last worker of a stage finishes, close() closes
+// nextData and prevReq, which tells the upstream stage to finish as well.
+// A terminal operation closes nextReq via terminalClose() when done, which
+// finishes the last stage and, through it, the whole pipeline.
 type genericStream[T any] struct {
-	lock   sync.Mutex
+	lock sync.Mutex
+
+	// closed reports that the workers of this stage have finished.
 	closed bool
+
+	// consumed reports that an intermediate or terminal operation (or
+	// Close) has been applied to this stage. A stage can be consumed
+	// only once.
+	consumed bool
 
 	parallel      bool
 	parallelCount int
-	ordered       bool
 
+	// gapless reports that the encounter orders produced by this stage
+	// are exactly 0, 1, 2, ... with no gaps, i.e. no upstream stage has
+	// dropped an element. FindFirst then knows that order 0 is the first
+	// element without seeing the rest of the stream.
+	gapless bool
+
+	// closeCount is the number of workers of this stage that have not
+	// finished yet. terminalCloseCount is the number of goroutines of
+	// the terminal operation that have not finished yet; it is set by
+	// startTerminal.
 	closeCount         int
 	terminalCloseCount int
 
 	prevReq  chan struct{}
 	prevData chan orderedData[T]
-	prevDone chan struct{}
+
+	// upstreamDone is closed by the first worker of this stage that finds
+	// upstream exhausted. It wakes the sibling workers waiting for a
+	// request in getNextReq: a downstream stage with a single requester
+	// (Limit, Sequential, Distinct, ...) may never send them one.
+	upstreamDone     chan struct{}
+	upstreamDoneOnce sync.Once
 
 	nextReq  chan struct{}
 	nextData chan orderedData[T]
@@ -44,26 +74,57 @@ func newGenericStream[T any](gs *genericStream[T]) *genericStream[T] {
 	return &genericStream[T]{
 		parallel:      gs.parallel,
 		parallelCount: gs.parallelCount,
+		gapless:       gs.gapless,
 
-		closeCount:         gs.parallelCount,
-		terminalCloseCount: gs.terminalCloseCount,
+		closeCount: gs.parallelCount,
 
-		prevReq:  gs.nextReq,
-		prevData: gs.nextData,
-		prevDone: gs.prevDone,
+		prevReq:      gs.nextReq,
+		prevData:     gs.nextData,
+		upstreamDone: make(chan struct{}),
 
 		nextReq:  make(chan struct{}, gs.parallelCount),
 		nextData: make(chan orderedData[T], gs.parallelCount*2),
 	}
 }
 
-func (gs *genericStream[T]) validateState() {
+const consumedMessage = "stream has already been operated upon or closed"
+
+// markConsumed marks this stage as consumed by an operation. It panics if
+// the stage has already been consumed, instead of letting the second
+// operation fail later with a send on a closed channel.
+func (gs *genericStream[T]) markConsumed() {
 	gs.lock.Lock()
 	defer gs.lock.Unlock()
 
-	if gs.closed {
-		panic("stream has already been closed")
+	if gs.consumed {
+		panic(consumedMessage)
 	}
+	gs.consumed = true
+}
+
+// checkNotConsumed panics if this stage has already been consumed. It is
+// used by operations that may return the receiver itself.
+func (gs *genericStream[T]) checkNotConsumed() {
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+
+	if gs.consumed {
+		panic(consumedMessage)
+	}
+}
+
+// startTerminal marks this stage as consumed by a terminal operation that
+// runs parallelCount goroutines, each of which calls terminalClose once
+// when it is done.
+func (gs *genericStream[T]) startTerminal() {
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+
+	if gs.consumed {
+		panic(consumedMessage)
+	}
+	gs.consumed = true
+	gs.terminalCloseCount = gs.parallelCount
 }
 
 func (gs *genericStream[T]) discard(c <-chan struct{}) {
@@ -108,18 +169,32 @@ func (gs *genericStream[T]) terminalClose() {
 	close(gs.nextReq)
 }
 
+// getNextReq waits for a request from downstream. It returns false when
+// downstream has finished (nextReq is closed) or upstream is exhausted.
+//
+// Returning false with a request still pending is safe: upstream only
+// produces an element for a pending getPrevData, so no element is in
+// flight once upstream is exhausted, and the last worker of this stage
+// closes nextData, which answers every pending request with "no more
+// elements".
 func (gs *genericStream[T]) getNextReq() bool {
 	select {
 	case _, ok := <-gs.nextReq:
 		return ok
-	case <-gs.prevDone:
+	case <-gs.upstreamDone: // nil (never ready) for stages without one
 		return false
 	}
 }
 
+// getPrevData requests one element from upstream and waits for it. It
+// returns false when upstream is exhausted, after waking the sibling
+// workers through upstreamDone.
 func (gs *genericStream[T]) getPrevData() (orderedData[T], bool) {
 	gs.prevReq <- struct{}{}
 	data, ok := <-gs.prevData
+	if !ok && gs.upstreamDone != nil {
+		gs.upstreamDoneOnce.Do(func() { close(gs.upstreamDone) })
+	}
 	return data, ok
 }
 
@@ -143,6 +218,20 @@ func (gs *genericStream[T]) terminalOpOrderedData(
 	gs.terminalClose()
 }
 
+// terminalOpMatchOrdered is terminalOpMatch for an operation that needs
+// the encounter order of each element.
+func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T]) bool) {
+	gs.nextReq <- struct{}{}
+	for od := range gs.nextData {
+		if !match(od) {
+			break
+		}
+		gs.nextReq <- struct{}{}
+	}
+
+	gs.terminalClose()
+}
+
 func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
@@ -156,16 +245,16 @@ func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
 }
 
 func (gs *genericStream[T]) Parallel() streamImpl[T] {
-	gs.validateState()
-
 	if gs.parallel {
+		gs.checkNotConsumed()
 		return gs
 	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
 	newGS.parallel = true
 	newGS.parallelCount = goMaxProcs
-	newGS.terminalCloseCount = goMaxProcs
+	newGS.closeCount = goMaxProcs
 	newGS.nextReq = make(chan struct{}, goMaxProcs)
 	newGS.nextData = make(chan orderedData[T], goMaxProcs*2)
 
@@ -178,17 +267,16 @@ func (gs *genericStream[T]) Parallel() streamImpl[T] {
 }
 
 func (gs *genericStream[T]) Sequential() streamImpl[T] {
-	gs.validateState()
-
 	if !gs.parallel {
+		gs.checkNotConsumed()
 		return gs
 	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
 	newGS.parallel = false
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
-	newGS.terminalCloseCount = 1
 	newGS.nextReq = make(chan struct{}, 1)
 	newGS.nextData = make(chan orderedData[T], 2)
 
@@ -214,9 +302,10 @@ func (gs *genericStream[T]) drain() {
 }
 
 func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T] {
-	gs.validateState()
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
+	newGS.gapless = false // may drop elements
 
 	parallelCount := gs.parallelCount
 	for range parallelCount {
@@ -246,14 +335,24 @@ func (gs *genericStream[T]) filter(predicate function.Predicate[T]) {
 	gs.close()
 }
 
+// Close cancels the pipeline if no operation has been applied to this
+// stage yet: closing nextReq makes the workers of this stage finish, which
+// in turn finishes every upstream stage and stops the source. If the stage
+// has already been consumed, the downstream operation is responsible for
+// finishing the pipeline and Close does nothing. Close is idempotent.
 func (gs *genericStream[T]) Close() {
-	gs.validateState()
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
 
-	panic("Not Implemented Yet")
+	if gs.consumed {
+		return
+	}
+	gs.consumed = true
+	close(gs.nextReq)
 }
 
 func (gs *genericStream[T]) ForEach(action function.Consumer[T]) {
-	gs.validateState()
+	gs.startTerminal()
 
 	if !gs.parallel {
 		gs.terminalOp(action)
@@ -272,7 +371,7 @@ func (gs *genericStream[T]) ForEach(action function.Consumer[T]) {
 }
 
 func (gs *genericStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
-	gs.validateState()
+	gs.startTerminal()
 
 	var dataSlice []T
 
@@ -307,7 +406,7 @@ func (gs *genericStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
 }
 
 func (gs *genericStream[T]) Peek(action function.Consumer[T]) streamImpl[T] {
-	gs.validateState()
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
 
@@ -333,7 +432,7 @@ func (gs *genericStream[T]) peek(action function.Consumer[T]) {
 }
 
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
-	gs.validateState()
+	gs.markConsumed()
 
 	// Validate on the caller's goroutine: a panic inside the worker
 	// goroutine could not be recovered and would crash the program.
@@ -341,11 +440,8 @@ func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 		panic(fmt.Sprintf("maxSize must not be negative: %v", maxSize))
 	}
 
-	if gs.ordered && gs.parallelCount > 1 {
-		panic("Limit doesn't support ordered parallel stream")
-	}
-
 	newGS := newGenericStream(gs)
+	newGS.gapless = false // may drop elements
 
 	// we don't process elements in parallel to limit the
 	// number of elements.
@@ -379,17 +475,14 @@ func (gs *genericStream[T]) limit(maxSize int) {
 }
 
 func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
-	gs.validateState()
+	gs.markConsumed()
 
 	if n < 0 {
 		panic(fmt.Sprintf("n must not be negative: %v", n))
 	}
 
-	if gs.ordered && gs.parallelCount > 1 {
-		panic("Skip doesn't support ordered parallel stream")
-	}
-
 	newGS := newGenericStream(gs)
+	newGS.gapless = false // may drop elements
 
 	// we don't process elements in parallel to limit the
 	// number of elements.
@@ -424,13 +517,10 @@ func (gs *genericStream[T]) skip(n int) {
 }
 
 func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImpl[T] {
-	gs.validateState()
-
-	if gs.ordered && gs.parallelCount > 1 {
-		panic("TakeWhile doesn't support ordered parallel stream")
-	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
+	newGS.gapless = false // may drop elements
 
 	// TakeWhile must be evaluated sequentially so that termination
 	// respects encounter order.
@@ -458,13 +548,10 @@ func (gs *genericStream[T]) takeWhile(predicate function.Predicate[T]) {
 }
 
 func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImpl[T] {
-	gs.validateState()
-
-	if gs.ordered && gs.parallelCount > 1 {
-		panic("DropWhile doesn't support ordered parallel stream")
-	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
+	newGS.gapless = false // may drop elements
 
 	// DropWhile must be evaluated sequentially so that the boundary
 	// between dropped and retained elements respects encounter order.
@@ -496,7 +583,7 @@ func (gs *genericStream[T]) dropWhile(predicate function.Predicate[T]) {
 }
 
 func (gs *genericStream[T]) ToSlice() []T {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan []orderedData[T])
 
@@ -520,7 +607,6 @@ func (gs *genericStream[T]) ToSlice() []T {
 		result := <-results
 		ods = append(ods, result...)
 	}
-	close(results)
 
 	// sort
 	slices.SortFunc(ods, func(a, b orderedData[T]) int {
@@ -546,7 +632,7 @@ func (gs *genericStream[T]) Reduce(
 	identity T,
 	accumulator function.BinaryOperator[T],
 ) T {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan T)
 	parallelCount := gs.parallelCount
@@ -571,7 +657,7 @@ func (gs *genericStream[T]) Reduce(
 func (gs *genericStream[T]) ReduceToOptional(
 	accumulator function.BinaryOperator[T],
 ) *Optional[T] {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan *Optional[T])
 
@@ -620,7 +706,7 @@ func (gs *genericStream[T]) ReduceToOptional(
 }
 
 func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan *Optional[T])
 
@@ -673,7 +759,7 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 }
 
 func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan *Optional[T])
 
@@ -726,7 +812,7 @@ func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
 }
 
 func (gs *genericStream[T]) Count() int {
-	gs.validateState()
+	gs.startTerminal()
 
 	results := make(chan int)
 
@@ -748,7 +834,7 @@ func (gs *genericStream[T]) Count() int {
 }
 
 func (gs *genericStream[T]) AnyMatch(predicate function.Predicate[T]) bool {
-	gs.validateState()
+	gs.startTerminal()
 
 	var matched atomic.Int64
 	var wg sync.WaitGroup
@@ -777,7 +863,7 @@ func (gs *genericStream[T]) AnyMatch(predicate function.Predicate[T]) bool {
 }
 
 func (gs *genericStream[T]) AllMatch(predicate function.Predicate[T]) bool {
-	gs.validateState()
+	gs.startTerminal()
 
 	var matched int64 = 1
 	var wg sync.WaitGroup
@@ -806,7 +892,7 @@ func (gs *genericStream[T]) AllMatch(predicate function.Predicate[T]) bool {
 }
 
 func (gs *genericStream[T]) NoneMatch(predicate function.Predicate[T]) bool {
-	gs.validateState()
+	gs.startTerminal()
 
 	var matched atomic.Int64
 	var wg sync.WaitGroup
@@ -834,31 +920,48 @@ func (gs *genericStream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 	return matched.Load() != 1
 }
 
+// FindFirst returns the element with the smallest encounter order.
+// Elements of a parallel pipeline arrive out of encounter order. If no
+// upstream stage drops elements (gapless), the element with order 0 is the
+// first one and FindFirst stops as soon as it arrives. Otherwise, since an
+// upstream Filter may drop any element, the first element can only be
+// known after every element has been seen, and FindFirst consumes the
+// whole stream. Use FindAny when any element will do, or Limit an infinite
+// stream before FindFirst.
 func (gs *genericStream[T]) FindFirst() *Optional[T] {
-	gs.validateState()
+	gs.startTerminal()
 
-	// We don't process in parallel.
-	gs.terminalCloseCount = 1
+	var (
+		lock  sync.Mutex
+		found bool
+		first orderedData[T]
+		wg    sync.WaitGroup
+	)
+	gapless := gs.gapless
+	for range gs.parallelCount {
+		wg.Go(func() {
+			gs.terminalOpMatchOrdered(func(od orderedData[T]) bool {
+				lock.Lock()
+				defer lock.Unlock()
+				if !found || od.order < first.order {
+					first = od
+					found = true
+				}
+				// Continue unless the first element is known.
+				return !(gapless && first.order == 0)
+			})
+		})
+	}
+	wg.Wait()
 
-	foundAny := false
-	var result T
-
-	// TODO: find the first one in order.
-	gs.terminalOpMatch(func(t T) bool {
-		foundAny = true
-		result = t
-
-		return false
-	})
-
-	if foundAny {
-		return OptionalOf(result)
+	if found {
+		return OptionalOf(first.data)
 	}
 	return OptionalEmpty[T]()
 }
 
 func (gs *genericStream[T]) FindAny() *Optional[T] {
-	gs.validateState()
+	gs.startTerminal()
 
 	var found int64 = 0
 	var wg sync.WaitGroup

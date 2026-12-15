@@ -17,15 +17,15 @@ Work through these steps in order. Skip a step only when it clearly doesn't appl
   - Needs `comparable` / `cmp.Ordered` / `Number`, or takes several streams → top-level function in
     `stream_func.go`.
   - Collection strategy → `*Collector` constructor in `collectors.go`.
-- Plan the parallel semantics: can it run with `parallelCount` workers, or does it need `parallelCount = 1` and a
-  panic on ordered parallel input (as `Limit` / `TakeWhile` do)?
+- Plan the parallel semantics: can it run with `parallelCount` workers, or does it need `parallelCount = 1`
+  (as `Limit` / `TakeWhile` do)? How does it stop upstream when downstream finishes early?
 
 ## 2. Implement
 1. `stream.go`: add the method to `streamImpl[T]` (non-generic ops) and the `Stream[T]` wrapper with a Javadoc-style
    doc comment. Keep the close state (`s.with(...)` or `close: s.close`).
 2. `seq_stream.go`: `iter.Seq` implementation with no goroutines. Capture `upstream := s.seq` and pass on `yield`
    results.
-3. `generic.go`: channel implementation following the existing op pattern (`validateState` → `newGenericStream` →
+3. `generic.go`: channel implementation following the existing op pattern (`markConsumed` → `newGenericStream` →
    workers → `close()` on every exit path). For generic helpers, both branches go in the `opImpl` type switch.
 4. Factories: return `Stream[T]{impl: &seqStream[T]{...}}` so the stream starts sequential.
 

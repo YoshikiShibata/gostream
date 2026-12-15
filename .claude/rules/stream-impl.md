@@ -31,14 +31,20 @@ paths:
   `consumed` flag.
 
 ## genericStream patterns
-- Each public op starts with `gs.validateState()`, builds `newGS := newGenericStream(gs)`, and starts workers
-  (`for range newGS.parallelCount { go newGS.op(...) }`).
+- Each intermediate op starts with `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
+  (`for range newGS.parallelCount { go newGS.op(...) }`). An op that may return the receiver itself (e.g.
+  `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
+- Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run
+  exactly `parallelCount` goroutines that each call a `terminalOp*` helper (which calls `terminalClose()` once).
 - Workers loop on `getNextReq()` / `getPrevData()`, send `orderedData` on `nextData`, and call `gs.close()` on every
   exit path. `close()` counts down `closeCount`, and the last worker closes `nextData` and `prevReq` and drains
   `nextReq` (`discard`).
 - Terminal ops use `terminalOp` / `terminalOpOrderedData` / `terminalOpMatch` and `terminalClose()`.
-- Order-sensitive or short-circuit ops (`Limit`, `Skip`, `TakeWhile`, `DropWhile`): panic if
-  `gs.ordered && gs.parallelCount > 1`, otherwise set `newGS.parallelCount = 1; newGS.closeCount = 1`.
+- Order-sensitive or short-circuit ops (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) set
+  `newGS.parallelCount = 1; newGS.closeCount = 1`. If an op changes `parallelCount`, set `closeCount` to match.
+- Validate arguments before starting goroutines: a panic inside a worker crashes the program.
+- Custom stages (`mapImpl`, `mapMultiImpl`, `flatMapImpl`, `Concat`) must also stop upstream when downstream closes
+  their `nextReq` early: close the upstream `nextReq` (and any inner stream's) on that exit path too.
 - Watch for goroutine leaks when the consumer stops early, sends on closed channels, double closes, and data races
   on shared counters. Run `go test -race` with several `GOMAXPROCS` values, and ask the `concurrency-reviewer` agent
   to review non-trivial changes.
@@ -46,5 +52,8 @@ paths:
 ## Close semantics
 - Every `Stream[T]`-returning method must keep `s.close` (`s.with` or `close: s.close`). `OnClose` handlers run once,
   in order, whichever derived stream `Close()` is called on.
-- `genericStream.Close()` currently panics ("Not Implemented Yet"). Don't call it on paths that may be parallel
-  unless you are implementing it.
+- `genericStream.Close()` cancels the pipeline by closing `nextReq` if the stage is not consumed yet, and does
+  nothing otherwise. `Stream.Close` runs the handlers first, then `impl.Close()`. A source's close handler must not
+  touch state that a pipeline goroutine may be using (see the mutex in `FileLines`).
+- Prove a new parallel op leaks nothing with an `assertNoLeak` case in `parallel_lifecycle_test.go`: full
+  consumption, short-circuit (`Limit`, `AnyMatch`), and `Close()` without consuming.

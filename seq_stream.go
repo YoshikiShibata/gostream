@@ -26,45 +26,23 @@ func (s *seqStream[T]) Parallel() streamImpl[T] {
 	// Directly create a parallel genericStream from the iter.Seq source.
 	// This eliminates the intermediate drain goroutines that
 	// genericStream.Parallel() would otherwise create.
-	nextReq := make(chan struct{}, goMaxProcs)
-	nextData := make(chan orderedData[T], goMaxProcs*2)
-	prevDone := make(chan struct{})
-
-	upstream := s.seq
-	go func() {
-		order := uint64(0)
-		upstream(func(v T) bool {
-			_, ok := <-nextReq
-			if !ok {
-				return false
-			}
-			nextData <- orderedData[T]{order: order, data: v}
-			order++
-			return true
-		})
-		close(nextData)
-		close(prevDone)
-		go func() {
-			for range nextReq {
-			}
-		}()
-	}()
-
-	return &genericStream[T]{
-		parallel:           true,
-		parallelCount:      goMaxProcs,
-		terminalCloseCount: goMaxProcs,
-		prevDone:           prevDone,
-		nextReq:            nextReq,
-		nextData:           nextData,
-	}
+	return s.newSource(true, goMaxProcs)
 }
 
-// toGenericStream converts a seqStream to a channel-based genericStream.
+// toGenericStream converts a seqStream to a non-parallel channel-based
+// genericStream.
 func (s *seqStream[T]) toGenericStream() *genericStream[T] {
-	nextReq := make(chan struct{}, goMaxProcs)
-	nextData := make(chan orderedData[T], goMaxProcs*2)
-	prevDone := make(chan struct{})
+	return s.newSource(false, 1)
+}
+
+// newSource starts a goroutine that feeds the elements of s, tagged with
+// their encounter order, into a source stage of a genericStream: one
+// element per request on nextReq. The goroutine stops iterating s as soon
+// as nextReq is closed, which happens when the pipeline finishes or is
+// cancelled (e.g. by Close or a short-circuiting operation).
+func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStream[T] {
+	nextReq := make(chan struct{}, parallelCount)
+	nextData := make(chan orderedData[T], parallelCount*2)
 
 	upstream := s.seq
 	go func() {
@@ -79,16 +57,15 @@ func (s *seqStream[T]) toGenericStream() *genericStream[T] {
 			return true
 		})
 		close(nextData)
-		close(prevDone)
-		go func() {
-			for range nextReq {
-			}
-		}()
+		// Absorb requests until downstream closes nextReq.
+		for range nextReq {
+		}
 	}()
 
 	return &genericStream[T]{
-		parallelCount: 1,
-		prevDone:      prevDone,
+		parallel:      parallel,
+		parallelCount: parallelCount,
+		gapless:       true,
 		nextReq:       nextReq,
 		nextData:      nextData,
 	}
