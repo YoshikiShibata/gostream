@@ -282,7 +282,7 @@ func Of[T any](data ...T) Stream[T] {
 func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		upstream := ss.seq
-		return Stream[T]{impl: &seqStream[T]{
+		return stream.with(&seqStream[T]{
 			seq: func(yield func(T) bool) {
 				seen := make(map[T]struct{})
 				upstream(func(v T) bool {
@@ -293,7 +293,7 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 					return yield(v)
 				})
 			},
-		}}
+		})
 	}
 
 	s := stream.impl.(*genericStream[T])
@@ -330,7 +330,7 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 		gs.close()
 	}()
 
-	return Stream[T]{impl: gs}
+	return stream.with(gs)
 }
 
 // Sorted returns a stream consisting of the elements of stream, sorted
@@ -338,7 +338,7 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		upstream := ss.seq
-		return Stream[T]{impl: &seqStream[T]{
+		return stream.with(&seqStream[T]{
 			seq: func(yield func(T) bool) {
 				var data []T
 				upstream(func(v T) bool {
@@ -352,7 +352,7 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 					}
 				}
 			},
-		}}
+		})
 	}
 
 	s := stream.impl.(*genericStream[T])
@@ -381,7 +381,7 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 		}
 		return 1
 	})
-	return Of(dataSlice...)
+	return stream.with(newSeqStream(dataSlice...))
 }
 
 // reduceWithImpl performs a reduction on impl into a value of type U, using
@@ -510,16 +510,16 @@ func CollectByCollector[T, R, A any](
 	return collector.Finisher()(a)
 }
 
-// Empty returns an empty Stream
+// Empty returns an empty sequential Stream.
 func Empty[T any]() Stream[T] {
 	return Stream[T]{impl: &seqStream[T]{
 		seq: func(yield func(T) bool) {},
 	}}
 }
 
-// Iterate returns an infinite sequential ordered Stream produces by iterative
-// appliation of a function f to an initial element seed, producing a Stream
-// consisiting of seed, f(seed), f(f(seed)), etc.
+// Iterate returns an infinite sequential ordered Stream produced by iterative
+// application of a function f to an initial element seed, producing a Stream
+// consisting of seed, f(seed), f(f(seed)), etc.
 func Iterate[T any](seed T, f function.UnaryOperator[T]) Stream[T] {
 	return Stream[T]{impl: &seqStream[T]{
 		seq: func(yield func(T) bool) {
@@ -581,21 +581,24 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		if bss, bOk := b.impl.(*seqStream[T]); bOk {
 			aSeq := ass.seq
 			bSeq := bss.seq
-			return Stream[T]{impl: &seqStream[T]{
-				seq: func(yield func(T) bool) {
-					stopped := false
-					aSeq(func(v T) bool {
-						if !yield(v) {
-							stopped = true
-							return false
+			return Stream[T]{
+				impl: &seqStream[T]{
+					seq: func(yield func(T) bool) {
+						stopped := false
+						aSeq(func(v T) bool {
+							if !yield(v) {
+								stopped = true
+								return false
+							}
+							return true
+						})
+						if !stopped {
+							bSeq(yield)
 						}
-						return true
-					})
-					if !stopped {
-						bSeq(yield)
-					}
+					},
 				},
-			}}
+				close: concatCloseState(a.close, b.close),
+			}
 		}
 	}
 
@@ -647,10 +650,10 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		gs.close()
 	}()
 
-	return Stream[T]{impl: gs}
+	return Stream[T]{impl: gs, close: concatCloseState(a.close, b.close)}
 }
 
-// Returns the sum of elements in this stream.
+// Sum returns the sum of the elements of stream, or zero if it is empty.
 func Sum[T Number](stream Stream[T]) T {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		var sum T
@@ -693,11 +696,15 @@ func Sum[T Number](stream Stream[T]) T {
 }
 
 // Range returns a sequential ordered Stream from startInclusive to
-// endExclusive (exclusive) by an incremental step of 1.
+// endExclusive (exclusive) by an incremental step of 1. The stream is
+// empty if endExclusive is not greater than startInclusive.
 func Range[T Number](
 	startInclusive T,
 	endExclusive T,
 ) Stream[T] {
+	if endExclusive <= startInclusive {
+		return Empty[T]()
+	}
 	return Iterate(
 		startInclusive,
 		func(t T) T {
@@ -706,12 +713,16 @@ func Range[T Number](
 	).Limit(int(endExclusive - startInclusive))
 }
 
-// RangeClosed returns a sequential ordered Stream from staticInclusive to
-// endInclusive (inclusive) by an incremental step of 1.
+// RangeClosed returns a sequential ordered Stream from startInclusive to
+// endInclusive (inclusive) by an incremental step of 1. The stream is
+// empty if endInclusive is less than startInclusive.
 func RangeClosed[T Number](
 	startInclusive T,
 	endInclusive T,
 ) Stream[T] {
+	if endInclusive < startInclusive {
+		return Empty[T]()
+	}
 	return Iterate(
 		startInclusive,
 		func(t T) T {

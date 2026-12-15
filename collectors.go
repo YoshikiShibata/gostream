@@ -245,7 +245,7 @@ func PartitioningByCollector[T, D, A any](
 	}
 }
 
-// ToUniqueKeysMapCollector returns a Collector that accumulate elements into
+// ToUniqueKeysMapCollector returns a Collector that accumulates elements into
 // a map[K]U whose keys and values are the result of applying the provided
 // mapping functions to the input elements.
 //
@@ -409,6 +409,9 @@ func ReducingCollector[T any](
 	}
 }
 
+// ReducingToOptionalCollector returns a Collector that performs a reduction
+// of its input elements under the specified BinaryOperator. The result is
+// described as an Optional, which is empty if there are no input elements.
 func ReducingToOptionalCollector[T any](
 	op function.BinaryOperator[T],
 ) *Collector[T, *Optional[T], *Optional[T]] {
@@ -470,7 +473,7 @@ func MinByCollector[T any](
 	)
 }
 
-// AveragingInt64 returns a Collector that produces the arithmetic mean of an
+// AveragingInt64Collector returns a Collector that produces the arithmetic mean of an
 // an int64-valued function applied to the input elements. If no elements are
 // present, the result is 0.
 func AveragingInt64Collector[T any](
@@ -498,15 +501,20 @@ func AveragingInt64Collector[T any](
 	}
 }
 
+// AveragingFloat64Collector returns a Collector that produces the arithmetic
+// mean of a float64-valued function applied to the input elements. If no
+// elements are present, the result is 0. The sum is computed with Kahan
+// (compensated) summation to reduce the accumulated rounding error.
 func AveragingFloat64Collector[T any](
 	mapper function.Function[T, float64],
 ) *Collector[T, *[4]float64, float64] {
 	// sumWithCompensation incorporates a new float64 value using Kahan
 	// summation/compensation summation.
 	//
-	// High-order bits of the sum are in (*intermediateSum)[0], low-order bits
-	// of the sum are in (*intermediateSum)[1], any additional elements are
-	// application-specific.
+	// High-order bits of the sum are in (*intermediateSum)[0], the negated
+	// low-order bits of the sum are in (*intermediateSum)[1], any additional
+	// elements are application-specific. The compensated sum is therefore
+	// (*intermediateSum)[0] - (*intermediateSum)[1].
 	sumWithCompensation := func(intermediateSum *[4]float64, value float64) {
 		tmp := value - (*intermediateSum)[1]
 		sum := (*intermediateSum)[0]
@@ -519,7 +527,9 @@ func AveragingFloat64Collector[T any](
 	// more same-signed infinite values, return the correctly-signed infinity
 	// stored in the simple sum.
 	computeFinalSum := func(summands *[4]float64) float64 {
-		tmp := (*summands)[0] + (*summands)[1]
+		// Better error bounds to subtract the negated low-order bits
+		// (JDK-8214761).
+		tmp := (*summands)[0] - (*summands)[1]
 		simpleSum := (*summands)[3]
 		if math.IsNaN(tmp) &&
 			(math.IsInf(simpleSum, 1) || math.IsInf(simpleSum, -1)) {
@@ -541,7 +551,8 @@ func AveragingFloat64Collector[T any](
 		},
 		combiner: func(a, b *[4]float64) *[4]float64 {
 			sumWithCompensation(a, (*b)[0])
-			sumWithCompensation(a, (*b)[1])
+			// Subtract the negated compensation of b (JDK-8214761).
+			sumWithCompensation(a, -(*b)[1])
 			(*a)[2] += (*b)[2]
 			(*a)[3] += (*b)[3]
 			return a

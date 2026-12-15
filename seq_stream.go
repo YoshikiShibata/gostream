@@ -175,6 +175,9 @@ func (s *seqStream[T]) Limit(maxSize int) streamImpl[T] {
 }
 
 func (s *seqStream[T]) Skip(n int) streamImpl[T] {
+	if n < 0 {
+		panic(fmt.Sprintf("n must not be negative: %v", n))
+	}
 	upstream := s.seq
 	return &seqStream[T]{
 		seq: func(yield func(T) bool) {

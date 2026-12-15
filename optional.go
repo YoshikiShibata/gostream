@@ -17,7 +17,7 @@ type Optional[T any] struct {
 	present bool
 }
 
-// Get returns the value if it is presen. Otherwise, Get panics.
+// Get returns the value if it is present. Otherwise, Get panics.
 func (o *Optional[T]) Get() T {
 	if o.present {
 		return o.value
@@ -30,12 +30,12 @@ func (o *Optional[T]) IsPresent() bool {
 	return o.present
 }
 
-// IsEmpty returns true if a value is not present, otherwise true
+// IsEmpty returns true if a value is not present, otherwise false.
 func (o *Optional[T]) IsEmpty() bool {
 	return !o.present
 }
 
-// IfPresent performs the give action with a value if the value is present,
+// IfPresent performs the given action with a value if the value is present,
 // otherwise does nothing.
 func (o *Optional[T]) IfPresent(action function.Consumer[T]) {
 	if o.present {
@@ -43,8 +43,8 @@ func (o *Optional[T]) IfPresent(action function.Consumer[T]) {
 	}
 }
 
-// IfPresentOrElese performs the give action with a value if the value is
-// present, otherwise performs the given empyAction.
+// IfPresentOrElse performs the given action with a value if the value is
+// present, otherwise performs the given emptyAction.
 func (o *Optional[T]) IfPresentOrElse(
 	action function.Consumer[T],
 	emptyAction func(),
@@ -57,9 +57,9 @@ func (o *Optional[T]) IfPresentOrElse(
 }
 
 // Filter returns an Optional describing a value if the value is present and
-// the value matches the give predicate, otherwise returns an empty Optional.
+// the value matches the given predicate, otherwise returns an empty Optional.
 func (o *Optional[T]) Filter(predicate function.Predicate[T]) *Optional[T] {
-	if o.present {
+	if !o.present {
 		return o // o is empty
 	}
 	if predicate(o.value) {
@@ -98,7 +98,7 @@ func (o *Optional[T]) OrElse(other T) T {
 	return other
 }
 
-// OrElseGet returns a value if the value is present, othwrwise returns
+// OrElseGet returns a value if the value is present, otherwise returns
 // the result produced by the supplying function.
 func (o *Optional[T]) OrElseGet(supplier function.Supplier[T]) T {
 	if o.present {
@@ -107,7 +107,7 @@ func (o *Optional[T]) OrElseGet(supplier function.Supplier[T]) T {
 	return supplier()
 }
 
-// OrElsePanic retruns a alue if the value is present, otherwise panics.
+// OrElsePanic returns a value if the value is present, otherwise panics.
 func (o *Optional[T]) OrElsePanic() T {
 	if o.present {
 		return o.value
@@ -117,7 +117,7 @@ func (o *Optional[T]) OrElsePanic() T {
 
 // String returns a non-empty string representation of this Optional
 // suitable for debugging. The exact presentation format is unspecified
-// and mya vary between implementations and versions.
+// and may vary between implementations and versions.
 func (o *Optional[T]) String() string {
 	if o.present {
 		return fmt.Sprintf("Optional[%v]", o.value)

@@ -335,6 +335,12 @@ func (gs *genericStream[T]) peek(action function.Consumer[T]) {
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 	gs.validateState()
 
+	// Validate on the caller's goroutine: a panic inside the worker
+	// goroutine could not be recovered and would crash the program.
+	if maxSize < 0 {
+		panic(fmt.Sprintf("maxSize must not be negative: %v", maxSize))
+	}
+
 	if gs.ordered && gs.parallelCount > 1 {
 		panic("Limit doesn't support ordered parallel stream")
 	}
@@ -350,9 +356,6 @@ func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 }
 
 func (gs *genericStream[T]) limit(maxSize int) {
-	if maxSize < 0 {
-		panic(fmt.Sprintf("maxSize must not be negative: %v", maxSize))
-	}
 	if maxSize == 0 {
 		gs.close()
 		return
@@ -377,6 +380,10 @@ func (gs *genericStream[T]) limit(maxSize int) {
 
 func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
 	gs.validateState()
+
+	if n < 0 {
+		panic(fmt.Sprintf("n must not be negative: %v", n))
+	}
 
 	if gs.ordered && gs.parallelCount > 1 {
 		panic("Skip doesn't support ordered parallel stream")

@@ -43,6 +43,28 @@ type closeState struct {
 	closed   bool
 }
 
+// run executes the registered handlers in registration order, at most
+// once. It is safe to call on a nil *closeState.
+func (c *closeState) run() {
+	if c == nil || c.closed {
+		return
+	}
+	c.closed = true
+	for _, h := range c.handlers {
+		h()
+	}
+}
+
+// concatCloseState returns the close state for a stream concatenated from
+// two streams: closing it closes a and then b, as Java's Stream.concat
+// does. It returns nil when neither input has close handlers.
+func concatCloseState(a, b *closeState) *closeState {
+	if a == nil && b == nil {
+		return nil
+	}
+	return &closeState{handlers: []func(){a.run, b.run}}
+}
+
 // Stream is a sequence of elements supporting sequential and parallel
 // aggregate operations, patterned after java.util.stream.Stream.
 type Stream[T any] struct {
@@ -59,12 +81,7 @@ func (s Stream[T]) with(impl streamImpl[T]) Stream[T] {
 // Close runs every close handler registered via OnClose (once), and
 // then closes the underlying implementation.
 func (s Stream[T]) Close() {
-	if s.close != nil && !s.close.closed {
-		s.close.closed = true
-		for _, h := range s.close.handlers {
-			h()
-		}
-	}
+	s.close.run()
 	s.impl.Close()
 }
 

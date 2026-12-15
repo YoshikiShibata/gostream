@@ -14,7 +14,7 @@ Java style.
 `Stream[T]`, the following functions are available:
 
 - `Of` function creates a `Stream` from values.
-- `Builder` can be used to create a `Stream` by adding elements.
+- `Builder[T]` can be used to create a `Stream` by adding elements (`Add`, then `Build`).
 - `FileLines` function returns a `Stream` of lines of a file.
 - `Range` function returns a `Stream` by an incremental step of 1.
 - `RangeClosed` function returns a `Stream` by an incremental step of 1.
@@ -128,6 +128,16 @@ odd := gostream.Of(1, 2, 3, 4, 5).
 // odd == [1 3 5]
 ```
 
+### Builder
+
+```go
+var b gostream.Builder[string]
+b.Add("x")
+b.Add("y")
+got := b.Build().ToSlice()
+// got == ["x" "y"]
+```
+
 ### OnClose — register close handlers (e.g. for FileLines)
 
 ```go
@@ -142,8 +152,10 @@ _ = s.Filter(func(v int) bool { return v > 1 }).Count()
 ```
 
 Handlers registered on a source stream are propagated to every derived
-stream, so `defer s.Close()` on any point in the pipeline fires the
-same handler set exactly once.
+stream (including those returned by `Distinct` and `Sorted`), so
+`defer s.Close()` on any point in the pipeline fires the same handler set
+exactly once. Closing a stream returned by `Concat(a, b)` runs the handlers
+of `a` and then those of `b`.
 
 ### TakeWhile / DropWhile
 
@@ -234,6 +246,7 @@ For `CollectByCollector` function, following functions as a `Collector` are prov
 - `PartitioningByToSliceCollector`
 - `PartitioningByCollector`
 - `ToMapCollector`
+- `ToUniqueKeysMapCollector`
 - `SummarizingCollector`
 - `SummingCollector`
 - `CountingCollector`
@@ -243,3 +256,29 @@ For `CollectByCollector` function, following functions as a `Collector` are prov
 - `MinByCollector`
 - `AveragingInt64Collector`
 - `AveragingFloat64Collector`
+
+## `Optional`
+
+Terminal operations that may not produce a value (`Min`, `Max`, `FindFirst`,
+`FindAny`, `ReduceToOptional`, ...) return `*Optional[T]`, patterned after
+`java.util.Optional`.
+
+- `OptionalOf`, `OptionalEmpty` create an `Optional`.
+- `Get`, `IsPresent`, `IsEmpty`, `IfPresent`, `IfPresentOrElse`, `Filter`,
+  `Or`, `Stream`, `OrElse`, `OrElseGet`, `OrElsePanic` are methods.
+- `OptionalMap` and `OptionalFlatMap` are top-level functions.
+
+```go
+name := gostream.Of("alice", "bob", "carol").
+    Filter(func(s string) bool { return len(s) > 3 }).
+    FindFirst().
+    Filter(func(s string) bool { return s != "alice" }).
+    OrElse("nobody")
+// name == "nobody"
+
+n := gostream.OptionalMap(gostream.OptionalOf("42"), func(s string) int {
+    v, _ := strconv.Atoi(s)
+    return v
+})
+// n.Get() == 42
+```
