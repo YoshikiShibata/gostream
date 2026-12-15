@@ -19,6 +19,6 @@ paths:
 - Use modern Go: range-over-func / `iter.Seq`, `range n` over ints, `slices`, `maps`, `strings.SplitSeq`, `min`/`max`
   builtins. `go fix` for 1.27 has already been applied, so keep the code in that style.
 - Return `*Optional[T]` (via `OptionalOf` / `OptionalEmpty`) for "maybe a value" results, as the existing API does.
-- Panic messages follow the existing style, e.g. `"Limit doesn't support ordered parallel stream"`, or
+- Panic messages follow the existing style, e.g. `"stream has already been operated upon or closed"`, or
   `fmt.Sprintf("maxSize must not be negative: %v", maxSize)`.
 - Don't add module dependencies without asking the user.

@@ -41,53 +41,87 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
 	nextReq := make(chan struct{}, gs.parallelCount)
 	nextData := make(chan orderedData[R], gs.parallelCount*2)
 
-	closeCounter := gs.parallelCount
-	var lock sync.Mutex
+	// The workers wait for requests with a plain receive on nextReq: a
+	// select on an additional channel makes every hand-off much slower.
+	// Instead of waking idle workers when upstream is exhausted, the
+	// worker that brings the in-flight count to zero closes nextData,
+	// which answers every pending request (including a single requester
+	// such as Limit) with "no more elements". Idle workers keep absorbing
+	// requests until downstream closes nextReq, and then exit.
+	var (
+		lock      sync.Mutex
+		exhausted bool // upstream has no more elements
+		inFlight  int  // requests passed upstream whose result is not sent yet
+		finished  bool // nextData and gs.nextReq are closed
+		live      = gs.parallelCount
+	)
 
-	closeChans := func() {
-		lock.Lock()
-		defer lock.Unlock()
-
-		if closeCounter > 1 {
-			closeCounter--
+	// finish closes nextData and stops upstream. It must be called with
+	// lock held, when no worker is in flight.
+	finish := func() {
+		if finished {
 			return
 		}
-
+		finished = true
 		close(nextData)
 		close(gs.nextReq)
-		go func() {
-			for range nextReq {
-			}
-		}()
 	}
 
 	parallelCount := gs.parallelCount
 	for range parallelCount {
 		go func() {
 			for range nextReq {
+				lock.Lock()
+				if exhausted {
+					// nextData is (or will soon be) closed, which
+					// answers this request.
+					lock.Unlock()
+					continue
+				}
+				inFlight++
+				lock.Unlock()
+
 				gs.nextReq <- struct{}{}
 				od, ok := <-gs.nextData
+
+				if ok {
+					nextData <- orderedData[R]{
+						order: od.order,
+						data:  mapper(od.data),
+					}
+				}
+
+				lock.Lock()
+				inFlight--
 				if !ok {
-					closeChans()
-					return
+					exhausted = true
 				}
-				r := mapper(od.data)
-				nextData <- orderedData[R]{
-					order: od.order,
-					data:  r,
+				if exhausted && inFlight == 0 {
+					finish()
 				}
+				lock.Unlock()
 			}
+
+			// Downstream closed nextReq: it has finished, possibly early.
+			// The last worker to leave stops upstream.
+			lock.Lock()
+			live--
+			if live == 0 {
+				finish()
+			}
+			lock.Unlock()
 		}()
 	}
 
 	return &genericStream[R]{
 		parallel:      gs.parallel,
 		parallelCount: parallelCount,
+		gapless:       gs.gapless,
 		nextReq:       nextReq,
 		nextData:      nextData,
 	}
@@ -122,7 +156,7 @@ func mapMultiImpl[T, R any](
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
 	nextReq := make(chan struct{})
 	nextData := make(chan orderedData[R])
@@ -131,6 +165,15 @@ func mapMultiImpl[T, R any](
 		var buffered []R
 		bufIdx := 0
 		order := uint64(0)
+
+		// Upstream exhausted: finish this stage and absorb further
+		// requests until downstream closes nextReq.
+		finish := func() {
+			close(nextData)
+			close(gs.nextReq)
+			for range nextReq {
+			}
+		}
 
 		for range nextReq {
 			// If we still have buffered outputs from the previous input,
@@ -148,12 +191,7 @@ func mapMultiImpl[T, R any](
 				gs.nextReq <- struct{}{}
 				od, ok := <-gs.nextData
 				if !ok {
-					close(nextData)
-					close(gs.nextReq)
-					go func() {
-						for range nextReq {
-						}
-					}()
+					finish()
 					return
 				}
 				buffered = buffered[:0]
@@ -169,10 +207,16 @@ func mapMultiImpl[T, R any](
 				}
 			}
 		}
+
+		// Downstream finished early (nextReq was closed): tell upstream
+		// to stop as well.
+		close(nextData)
+		close(gs.nextReq)
 	}()
 
 	return &genericStream[R]{
 		parallelCount: 1,
+		gapless:       true, // orders are assigned as 0, 1, 2, ...
 		nextReq:       nextReq,
 		nextData:      nextData,
 	}
@@ -215,7 +259,7 @@ func flatMapImpl[T, R any](
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
 	nextReq := make(chan struct{})
 	nextData := make(chan orderedData[R])
@@ -232,12 +276,13 @@ func flatMapImpl[T, R any](
 					gs.nextReq <- struct{}{}
 					od, ok := <-gs.nextData
 					if !ok {
+						// Upstream exhausted: finish this stage and
+						// absorb further requests until downstream
+						// closes nextReq.
 						close(nextData)
 						close(gs.nextReq)
-						go func() {
-							for range nextReq {
-							}
-						}()
+						for range nextReq {
+						}
 						return
 					}
 
@@ -261,6 +306,14 @@ func flatMapImpl[T, R any](
 				}
 			}
 		}
+
+		// Downstream finished early (nextReq was closed): stop the
+		// current inner stream and tell upstream to stop as well.
+		if rgs != nil {
+			close(rgs.nextReq)
+		}
+		close(nextData)
+		close(gs.nextReq)
 	}()
 
 	// Always return non-parallel stream
@@ -297,10 +350,11 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	}
 
 	s := stream.impl.(*genericStream[T])
-	s.validateState()
+	s.markConsumed()
 
 	gs := &genericStream[T]{
 		parallelCount: 1,
+		closeCount:    1,
 		prevReq:       s.nextReq,
 		prevData:      s.nextData,
 		nextReq:       make(chan struct{}),
@@ -356,7 +410,7 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 	}
 
 	s := stream.impl.(*genericStream[T])
-	s.validateState()
+	s.markConsumed()
 
 	prevReq := s.nextReq
 	prevData := s.nextData
@@ -372,15 +426,7 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 	}
 	close(prevReq)
 
-	slices.SortFunc(dataSlice, func(a, b T) int {
-		if a == b {
-			return 0
-		}
-		if a < b {
-			return -1
-		}
-		return 1
-	})
+	slices.SortFunc(dataSlice, cmp.Compare[T])
 	return stream.with(newSeqStream(dataSlice...))
 }
 
@@ -403,7 +449,7 @@ func reduceWithImpl[T, U any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.validateState()
+	s.startTerminal()
 
 	prevReq := s.nextReq
 	prevData := s.nextData
@@ -432,7 +478,6 @@ func reduceWithImpl[T, U any](
 	}
 
 	close(prevReq)
-	close(results)
 
 	return result
 }
@@ -456,7 +501,7 @@ func collectImpl[T, R any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.validateState()
+	s.startTerminal()
 
 	prevReq := s.nextReq
 	prevData := s.nextData
@@ -486,7 +531,6 @@ func collectImpl[T, R any](
 	}
 
 	close(prevReq)
-	close(results)
 
 	return result
 }
@@ -602,52 +646,92 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		}
 	}
 
+	// Validate both inputs before starting a source goroutine or marking
+	// anything consumed, so that a panic leaves nothing running.
+	agen, aIsGen := a.impl.(*genericStream[T])
+	bgen, bIsGen := b.impl.(*genericStream[T])
+	if aIsGen && bIsGen && agen == bgen {
+		panic(consumedMessage)
+	}
+	if aIsGen {
+		agen.checkNotConsumed()
+	}
+	if bIsGen {
+		bgen.checkNotConsumed()
+	}
+
 	ags := asGenericStream(a.impl)
-	bgs := asGenericStream(b.impl)
-	ags.validateState()
-	bgs.validateState()
+	ags.markConsumed()
+
+	// b is started only when a is exhausted, unless it is already a
+	// running parallel pipeline.
+	bss, _ := b.impl.(*seqStream[T])
+	var bgs *genericStream[T]
+	if bIsGen {
+		bgs = bgen
+		bgs.markConsumed()
+	}
 
 	// The concatenated stream is always not parallel.
 	gs := &genericStream[T]{
 		parallelCount: 1,
+		closeCount:    1,
 		nextReq:       make(chan struct{}),
 		nextData:      make(chan orderedData[T]),
 	}
 
 	go func() {
-		gs.prevReq = ags.nextReq
-		gs.prevData = ags.nextData
+		cur := ags
 		switchedToB := false
 
+		// Elements of b are placed after every element of a: their
+		// orders are shifted past the largest order seen in a. In a
+		// parallel a, the last element to arrive need not carry the
+		// largest order.
 		offset := uint64(0)
-		lastOrder := uint64(0)
+		maxOrder := uint64(0)
+		seenA := false
+
+		defer func() {
+			close(gs.nextData)
+			// Stop the input being read, and b if it was never read.
+			close(cur.nextReq)
+			if !switchedToB && bgs != nil {
+				close(bgs.nextReq)
+			}
+			// Absorb requests until downstream closes gs.nextReq.
+			for range gs.nextReq {
+			}
+		}()
 
 		for range gs.nextReq {
-			data, ok := gs.getPrevData()
-			if !ok {
+			for {
+				cur.nextReq <- struct{}{}
+				od, ok := <-cur.nextData
+				if ok {
+					if !switchedToB && (!seenA || od.order > maxOrder) {
+						maxOrder = od.order
+						seenA = true
+					}
+					gs.nextData <- orderedData[T]{order: od.order + offset, data: od.data}
+					break
+				}
 				if switchedToB {
-					gs.close()
 					return
 				}
 
-				gs.prevReq = bgs.nextReq
-				gs.prevData = bgs.nextData
+				// a is exhausted: stop it and continue with b.
+				close(ags.nextReq)
+				if bgs == nil {
+					bgs = bss.toGenericStream()
+				}
+				cur = bgs
 				switchedToB = true
-				offset = lastOrder + 1
-
-				data, ok = gs.getPrevData()
-				if !ok {
-					gs.close()
-					return
+				if seenA {
+					offset = maxOrder + 1
 				}
-			}
-			lastOrder = data.order
-			gs.nextData <- orderedData[T]{
-				order: data.order + offset,
-				data:  data.data,
 			}
 		}
-		gs.close()
 	}()
 
 	return Stream[T]{impl: gs, close: concatCloseState(a.close, b.close)}
@@ -665,7 +749,7 @@ func Sum[T Number](stream Stream[T]) T {
 	}
 
 	gs := stream.impl.(*genericStream[T])
-	gs.validateState()
+	gs.startTerminal()
 
 	if !gs.parallel {
 		var sum T
@@ -691,7 +775,6 @@ func Sum[T Number](stream Stream[T]) T {
 	for range parallelCount {
 		sum += <-sums
 	}
-	close(sums)
 	return sum
 }
 

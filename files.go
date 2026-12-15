@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"sync"
 )
 
 // maxLineLength is the maximum length in bytes of a single line read by
@@ -36,14 +37,25 @@ func FileLines(filepath string) (Stream[string], error) {
 	input.Split(bufio.ScanLines)
 	input.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), maxLineLength)
 
-	consumed := false
+	// After Parallel, the lines are read by a pipeline goroutine while
+	// Close may be called from the user's goroutine, so the state shared
+	// by the iteration and the close handler is guarded by mu.
+	var (
+		mu      sync.Mutex
+		started bool // the iteration has begun; it closes f itself
+		closed  bool // Close was called before the iteration began
+	)
 	return Stream[string]{
 		impl: &seqStream[string]{
 			seq: func(yield func(string) bool) {
-				if consumed {
+				mu.Lock()
+				if started || closed {
+					mu.Unlock()
 					return
 				}
-				consumed = true
+				started = true
+				mu.Unlock()
+
 				defer f.Close()
 				for input.Scan() {
 					if !yield(input.Text()) {
@@ -56,8 +68,15 @@ func FileLines(filepath string) (Stream[string], error) {
 			},
 		},
 		close: &closeState{handlers: []func(){func() {
-			consumed = true
-			f.Close()
+			mu.Lock()
+			defer mu.Unlock()
+			closed = true
+			if !started {
+				f.Close()
+			}
+			// Otherwise the iteration closes f when it stops: on a
+			// parallel stream, Stream.Close cancels the pipeline right
+			// after running this handler.
 		}}},
 	}, nil
 }

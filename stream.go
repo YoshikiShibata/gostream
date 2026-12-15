@@ -2,7 +2,11 @@
 
 package gostream
 
-import "github.com/YoshikiShibata/gostream/function"
+import (
+	"sync"
+
+	"github.com/YoshikiShibata/gostream/function"
+)
 
 // streamImpl is the unexported implementation interface backing Stream[T].
 // Concrete implementations (seqStream, genericStream) satisfy this interface.
@@ -39,18 +43,36 @@ type streamImpl[T any] interface {
 // derive from the same source share the same *closeState, so a handler
 // registered on one branch is observed by Close() on any branch.
 type closeState struct {
+	mu       sync.Mutex
 	handlers []func()
 	closed   bool
 }
 
+// add registers handler to be run by run.
+func (c *closeState) add(handler func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handlers = append(c.handlers, handler)
+}
+
 // run executes the registered handlers in registration order, at most
-// once. It is safe to call on a nil *closeState.
+// once. It is safe to call on a nil *closeState and from several
+// goroutines. The handlers run without holding the lock, so a handler may
+// itself close other streams.
 func (c *closeState) run() {
-	if c == nil || c.closed {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return
 	}
 	c.closed = true
-	for _, h := range c.handlers {
+	handlers := c.handlers
+	c.mu.Unlock()
+
+	for _, h := range handlers {
 		h()
 	}
 }
@@ -95,7 +117,7 @@ func (s Stream[T]) OnClose(handler func()) Stream[T] {
 			close: &closeState{handlers: []func(){handler}},
 		}
 	}
-	s.close.handlers = append(s.close.handlers, handler)
+	s.close.add(handler)
 	return s
 }
 
@@ -256,7 +278,11 @@ func (s Stream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 }
 
 // FindFirst returns an Optional describing the first element of this
-// stream or an empty Optional if the stream is empty.
+// stream or an empty Optional if the stream is empty. On a parallel stream
+// on which an element may have been dropped since Parallel (by Filter,
+// Distinct, Limit, ...), the first element in encounter order can only be
+// known after every element has been seen, so FindFirst consumes the whole
+// stream; use FindAny if any element will do.
 func (s Stream[T]) FindFirst() *Optional[T] { return s.impl.FindFirst() }
 
 // FindAny returns an Optional describing some element of the stream, or

@@ -37,7 +37,7 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
 |---|---|
 | `stream.go` | Exported `Stream[T]` struct `{impl streamImpl[T]; close *closeState}`, the unexported `streamImpl[T]` interface, and every method. Non-generic methods delegate with `s.with(s.impl.X(...))`. Generic methods (`Map`, `FlatMap`, `MapMulti`, `ReduceWith`, `Collect`) call `*Impl` helpers and pass `close: s.close` along. |
 | `seq_stream.go` | `seqStream[T]`, the **sequential** impl, built on an `iter.Seq[T]` with no goroutines or channels. `Parallel()` turns it into a parallel `genericStream`. `toGenericStream` / `asGenericStream` connect the two impls. |
-| `generic.go` | `genericStream[T]`, the **channel/goroutine** impl used after `Parallel()`. Stages pass `orderedData[T]{order, data}` and are wired with `prevReq/prevData/prevDone` → `nextReq/nextData`. Each stage runs `parallelCount` workers and counts down `closeCount` / `terminalCloseCount` before closing channels. |
+| `generic.go` | `genericStream[T]`, the **channel/goroutine** impl used after `Parallel()`. Stages pass `orderedData[T]{order, data}` and are wired with `prevReq/prevData` → `nextReq/nextData`. Each stage runs `parallelCount` workers; the first worker to find upstream exhausted closes `upstreamDone` to wake its siblings and counts down `closeCount` / `terminalCloseCount` before closing channels. `Close()` cancels a stage no op has consumed yet. |
 | `stream_func.go` | Helpers that type-switch on the two impls (`mapImpl`, `flatMapImpl`, `mapMultiImpl`, `reduceWithImpl`, `collectImpl`), factories (`Of`, `Empty`, `Range`, `RangeClosed`, `Iterate`, `IterateN`, `Generate`, `Concat`), and top-level functions that need a constraint (`Distinct`, `Sorted`, `Sum`, `Min`, `Max`, `CollectByCollector`). |
 | `files.go` | `FileLines`, a lazy and single-use `seqStream`. The file is closed on exhaustion, on short-circuit, or by `Close()`. Read errors panic with a wrapped error (like Java's `UncheckedIOException`). |
 | `collector.go`, `collectors.go` | `Collector[T, A, R]` and the `*Collector` constructors used with `CollectByCollector`. |
@@ -58,9 +58,15 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
 4. **Every op works on both impls.** Add it to `streamImpl[T]` and implement it on `seqStream` and `genericStream`,
    or route it through a `*Impl` helper that handles both.
 5. Short-circuit / order-sensitive ops on `genericStream` (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) run with
-   `parallelCount = 1` and panic on ordered parallel input.
-6. Known gap: `genericStream.Close()` panics with `"Not Implemented Yet"`. Don't assume `Close()` is safe on a
-   parallel stream.
+   `parallelCount = 1` and see elements in *arrival* order after `Parallel()` (like Java's unordered streams).
+   `ToSlice` and `FindFirst` respect encounter order (`orderedData.order`). A parallel `FindFirst` stops at order 0
+   only if the stage is `gapless` (no upstream stage can drop elements); otherwise it consumes the whole stream.
+   New stages that may drop elements must set `gapless = false`.
+6. **Every goroutine ends** after full consumption, a short-circuit, or `Close()` on an abandoned parallel
+   stream. `parallel_lifecycle_test.go` checks this with `assertNoLeak`. Add a case there for every new parallel op.
+7. A `genericStream` stage can be consumed only once: every op calls `markConsumed()` (terminal ops call
+   `startTerminal()`), and a second use panics with `"stream has already been operated upon or closed"`.
+   Known gap: a panic inside a user callback running in a pipeline goroutine still crashes the process.
 
 ## Working on this repo
 

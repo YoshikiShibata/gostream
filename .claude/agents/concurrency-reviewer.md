@@ -10,14 +10,17 @@ files. You report findings.
 ## Background
 - `Stream[T]` wraps a `streamImpl[T]`. `seqStream` (seq_stream.go) is built on `iter.Seq` and must never start
   goroutines. `genericStream` (generic.go) is a pipeline of stages connected by channels:
-  `prevReq/prevData/prevDone` → `nextReq/nextData`, carrying `orderedData[T]{order, data}`.
+  `prevReq/prevData` → `nextReq/nextData`, carrying `orderedData[T]{order, data}`.
 - Each stage runs `parallelCount` worker goroutines. `close()` counts down `closeCount`, and the last worker closes
   `nextData` and `prevReq` and drains `nextReq` via `discard`. Terminal ops use `terminalOp*` and
-  `terminalClose()` (counting down `terminalCloseCount`, then closing `nextReq`). `prevDone` lets workers stop when
-  the source is exhausted.
+  `terminalClose()` (counting down `terminalCloseCount`, then closing `nextReq`). Each stage's `upstreamDone` (closed by the
+  first worker that sees upstream exhausted) wakes sibling workers that a single-requester downstream stage
+  (`Limit`, `Sequential`, `Distinct`, `Concat`) would never send a request to.
 - Short-circuit / order-sensitive stages (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) use `parallelCount = 1` and
-  panic on ordered parallel input.
-- `goMaxProcs` is fixed at package init. `genericStream.Close()` intentionally panics ("Not Implemented Yet").
+  see arrival order. `ToSlice` / `FindFirst` use `orderedData.order`.
+- Ops call `markConsumed()` (terminal ops `startTerminal()`, which sets `terminalCloseCount = parallelCount`).
+  `genericStream.Close()` closes `nextReq` of an unconsumed stage to cancel the pipeline.
+- `goMaxProcs` is fixed at package init. `parallel_lifecycle_test.go` has `assertNoLeak` for leak checks.
 
 ## What to check
 1. **Leaks**: every goroutine has an exit path when (a) upstream is exhausted, (b) downstream stops early
