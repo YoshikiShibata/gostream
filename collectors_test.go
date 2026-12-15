@@ -4,6 +4,8 @@ package gostream
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -441,4 +443,154 @@ func TestCollectors_AveragingFloat64Collector(t *testing.T) {
 	if average != wantAverage {
 		t.Errorf("average is %e, want %e", average, wantAverage)
 	}
+}
+
+// TestCollectors_AveragingFloat64Collector_Compensation checks that Kahan
+// compensation actually improves the result: with 1.0 followed by values
+// below half an ulp of 1.0, naive summation loses every small term, while
+// compensated summation yields the correctly rounded sum. Applying the
+// compensation with the wrong sign moves the result away from the exact
+// value instead (see JDK-8214761).
+func TestCollectors_AveragingFloat64Collector_Compensation(t *testing.T) {
+	for _, n := range []int{1, 1000} {
+		data := make([]float64, 0, n+1)
+		data = append(data, 1.0)
+		for range n {
+			data = append(data, 1e-16)
+		}
+
+		// The best a compensated sum can do is the correctly rounded
+		// exact sum; dividing it by the count rounds once more.
+		exactSum := new(big.Float).SetPrec(256)
+		for _, v := range data {
+			exactSum.Add(exactSum, new(big.Float).SetPrec(256).SetFloat64(v))
+		}
+		sum, _ := exactSum.Float64()
+		want := sum / float64(len(data))
+
+		for _, parallel := range []bool{false, true} {
+			s := Of(data...)
+			name := fmt.Sprintf("n=%d/serial", n)
+			if parallel {
+				s = s.Parallel()
+				name = fmt.Sprintf("n=%d/parallel", n)
+			}
+			t.Run(name, func(t *testing.T) {
+				got := CollectByCollector(s, AveragingFloat64Collector(func(v float64) float64 { return v }))
+				// How a parallel stream splits many elements into
+				// partial sums is nondeterministic, and combining
+				// compensated partial sums is not exactly rounded, so
+				// allow one ulp there. With n=1 the result is exact
+				// for every split; the uncompensated or wrong-signed
+				// result is one ulp off, so n=1 still detects it.
+				tolerance := 0.0
+				if parallel && n > 1 {
+					tolerance = ulp(want)
+				}
+				if diff := math.Abs(got - want); diff > tolerance {
+					t.Errorf("average = %.20g, want %.20g (diff %g, tolerance %g)", got, want, diff, tolerance)
+				}
+			})
+		}
+	}
+}
+
+// TestCollectors_AveragingFloat64Collector_CombinerCompensation drives the
+// combiner directly, so that both partial results carry a non-zero
+// compensation term regardless of how a parallel stream splits its input.
+func TestCollectors_AveragingFloat64Collector_CombinerCompensation(t *testing.T) {
+	c := AveragingFloat64Collector(func(v float64) float64 { return v })
+	partial := func(values ...float64) *[4]float64 {
+		a := c.Supplier()()
+		for _, v := range values {
+			c.Accumulator()(a, v)
+		}
+		return a
+	}
+	// b carries a compensation term of 1.5e-16 that the combiner must
+	// subtract, not add. The exact sum 3 + 1.5e-16 rounds to 3.0, so the
+	// average is 0.75; adding the compensation yields 0.7500000000000001.
+	got := c.Finisher()(c.Combiner()(partial(1.0, 1.0), partial(1.0, 1.5e-16)))
+
+	if want := 0.75; got != want {
+		t.Errorf("average = %.20g, want %.20g", got, want)
+	}
+}
+
+func TestCollectors_ToUniqueKeysMapCollector(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		s := Of("a", "bb", "ccc")
+		name := "serial"
+		if parallel {
+			s = s.Parallel()
+			name = "parallel"
+		}
+		t.Run(name, func(t *testing.T) {
+			got := CollectByCollector(s, ToUniqueKeysMapCollector(
+				func(s string) string { return s },
+				func(s string) int { return len(s) },
+			))
+			want := map[string]int{"a": 1, "bb": 2, "ccc": 3}
+			if len(got) != len(want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			for k, v := range want {
+				if got[k] != v {
+					t.Errorf("got[%q] = %d, want %d", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+// Only the sequential case is tested: on a parallel stream the panic is
+// raised inside a pipeline goroutine and cannot be recovered yet.
+func TestCollectors_ToUniqueKeysMapCollector_PanicsOnDuplicateKey(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("did not panic on a duplicate key")
+		}
+	}()
+	CollectByCollector(Of("a", "b", "a"), ToUniqueKeysMapCollector(
+		func(s string) string { return s },
+		func(s string) int { return len(s) },
+	))
+}
+
+func TestCollectors_ReducingToOptionalCollector(t *testing.T) {
+	add := func(a, b int) int { return a + b }
+	for _, parallel := range []bool{false, true} {
+		name := "serial"
+		if parallel {
+			name = "parallel"
+		}
+		t.Run(name, func(t *testing.T) {
+			source := func(data ...int) Stream[int] {
+				s := Of(data...)
+				if parallel {
+					s = s.Parallel()
+				}
+				return s
+			}
+
+			got := CollectByCollector(source(makeIntData(100)...), ReducingToOptionalCollector(add))
+			if !got.IsPresent() || got.Get() != 4950 {
+				t.Errorf("sum of 0..99 = %v, want Optional[4950]", got)
+			}
+
+			got = CollectByCollector(source(7), ReducingToOptionalCollector(add))
+			if !got.IsPresent() || got.Get() != 7 {
+				t.Errorf("single element = %v, want Optional[7]", got)
+			}
+
+			got = CollectByCollector(source(), ReducingToOptionalCollector(add))
+			if got.IsPresent() {
+				t.Errorf("empty stream = %v, want empty", got)
+			}
+		})
+	}
+}
+
+func ulp(x float64) float64 {
+	return math.Nextafter(x, math.Inf(1)) - x
 }

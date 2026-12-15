@@ -8,12 +8,19 @@ import (
 	"os"
 )
 
+// maxLineLength is the maximum length in bytes of a single line read by
+// FileLines. It is far above bufio.Scanner's default 64 KiB limit, so that
+// ordinary long lines are supported, while still bounding the memory used
+// for one line of an unexpected (e.g. binary) file.
+const maxLineLength = 1 << 20
+
 // FileLines returns a sequential Stream of the lines of the specified file.
 // The returned error reports only a failure to open the file. Because the
 // lines are read lazily by the terminal operation, an error that occurs
-// while reading (for example, bufio.ErrTooLong or an I/O error) causes the
-// terminal operation to panic with an error wrapping the cause, in the same
-// way that Java's Files.lines throws UncheckedIOException.
+// while reading (for example, an I/O error, or bufio.ErrTooLong for a line
+// longer than 1 MiB) causes the terminal operation to panic with an error
+// wrapping the cause, in the same way that Java's Files.lines throws
+// UncheckedIOException.
 //
 // The file is closed when the stream has been fully consumed, when a
 // short-circuiting operation stops the iteration, or when Close is called
@@ -27,6 +34,7 @@ func FileLines(filepath string) (Stream[string], error) {
 
 	input := bufio.NewScanner(f)
 	input.Split(bufio.ScanLines)
+	input.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), maxLineLength)
 
 	consumed := false
 	return Stream[string]{

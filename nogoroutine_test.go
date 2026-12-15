@@ -196,9 +196,35 @@ func TestFileLines_CloseWithoutConsuming(t *testing.T) {
 	}
 }
 
-func TestFileLines_PanicsOnReadError(t *testing.T) {
+func TestFileLines_LongLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "long.txt")
-	long := strings.Repeat("x", bufio.MaxScanTokenSize+1)
+	// Longer than bufio.Scanner's default 64 KiB token limit.
+	long := strings.Repeat("x", 4*bufio.MaxScanTokenSize)
+	if err := os.WriteFile(path, []byte("first\n"+long+"\nlast\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := FileLines(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.ToSlice()
+	if len(got) != 3 || got[0] != "first" || got[1] != long || got[2] != "last" {
+		t.Errorf("got %d lines (lengths %v), want [first, %d x's, last]", len(got), lineLengths(got), len(long))
+	}
+}
+
+func lineLengths(lines []string) []int {
+	lengths := make([]int, len(lines))
+	for i, l := range lines {
+		lengths[i] = len(l)
+	}
+	return lengths
+}
+
+func TestFileLines_PanicsOnReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "too_long.txt")
+	long := strings.Repeat("x", maxLineLength+1)
 	if err := os.WriteFile(path, []byte("first\n"+long+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

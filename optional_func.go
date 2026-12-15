@@ -4,7 +4,7 @@ package gostream
 
 import "github.com/YoshikiShibata/gostream/function"
 
-// OptionalOf returns an Optional describing the give value.
+// OptionalOf returns an Optional describing the given value.
 func OptionalOf[T any](value T) *Optional[T] {
 	return &Optional[T]{
 		value:   value,
@@ -12,19 +12,20 @@ func OptionalOf[T any](value T) *Optional[T] {
 	}
 }
 
-// OptionalEmtpy returns an empty Optional instance. No value is present for
+// OptionalEmpty returns an empty Optional instance. No value is present for
 // this Optional.
 func OptionalEmpty[T any]() *Optional[T] {
 	return &Optional[T]{}
 }
 
-// OptionalMap returns the result applying the give mapping function to a value
-// if the value is present, otherwise returns an empty Optional
+// OptionalMap returns an Optional describing the result of applying the
+// given mapping function to a value if the value is present, otherwise
+// returns an empty Optional.
 func OptionalMap[U, T any](
 	o *Optional[T],
 	mapper function.Function[T, U],
 ) *Optional[U] {
-	if o.IsPresent() {
+	if !o.IsPresent() {
 		return &Optional[U]{} // empty
 	}
 	return &Optional[U]{
@@ -33,8 +34,9 @@ func OptionalMap[U, T any](
 	}
 }
 
-// OptionalFlagMap returns the result of applying the give Optional-bearing
-// mapping function to a value, otherwise returns an empty Optional
+// OptionalFlatMap returns the result of applying the given Optional-bearing
+// mapping function to a value if the value is present, otherwise returns an
+// empty Optional. It panics if the mapping function returns nil.
 func OptionalFlatMap[U, T any](
 	o *Optional[T],
 	mapper function.Function[T, *Optional[U]],
