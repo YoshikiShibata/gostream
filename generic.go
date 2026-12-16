@@ -813,7 +813,7 @@ func (gs *genericStream[T]) ReduceToOptional(
 	return OptionalEmpty[T]()
 }
 
-func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
+func (gs *genericStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
 	gs.startTerminal()
 
 	parallelCount := gs.parallelCount
@@ -827,7 +827,7 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 				if !foundAny {
 					foundAny = true
 					result = t
-				} else if less(t, result) {
+				} else if cmp(t, result) < 0 {
 					result = t
 				}
 			})
@@ -856,7 +856,7 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 			continue
 		}
 
-		if less(oResult.Get(), result) {
+		if cmp(oResult.Get(), result) < 0 {
 			result = oResult.Get()
 		}
 	}
@@ -867,7 +867,7 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 	return OptionalEmpty[T]()
 }
 
-func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
+func (gs *genericStream[T]) Max(cmp func(a, b T) int) *Optional[T] {
 	gs.startTerminal()
 
 	parallelCount := gs.parallelCount
@@ -881,7 +881,7 @@ func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
 				if !foundAny {
 					foundAny = true
 					result = t
-				} else if less(result, t) {
+				} else if cmp(t, result) > 0 {
 					result = t
 				}
 			})
@@ -910,7 +910,7 @@ func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
 			continue
 		}
 
-		if less(result, oResult.Get()) {
+		if cmp(oResult.Get(), result) > 0 {
 			result = oResult.Get()
 		}
 	}

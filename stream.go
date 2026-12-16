@@ -28,8 +28,8 @@ type streamImpl[T any] interface {
 	ToSlice() []T
 	Reduce(identity T, accumulator function.BinaryOperator[T]) T
 	ReduceToOptional(accumulator function.BinaryOperator[T]) *Optional[T]
-	Min(less Less[T]) *Optional[T]
-	Max(less Less[T]) *Optional[T]
+	Min(cmp func(a, b T) int) *Optional[T]
+	Max(cmp func(a, b T) int) *Optional[T]
 	Count() int
 	AnyMatch(predicate function.Predicate[T]) bool
 	AllMatch(predicate function.Predicate[T]) bool
@@ -249,12 +249,16 @@ func (s Stream[T]) ReduceToOptional(accumulator function.BinaryOperator[T]) *Opt
 }
 
 // Min returns the minimum element of this stream according to the
-// provided Less.
-func (s Stream[T]) Min(less Less[T]) *Optional[T] { return s.impl.Min(less) }
+// provided comparison function, which returns a negative number when
+// a < b, a positive number when a > b and zero otherwise, like the cmp
+// argument of Sorted and slices.SortFunc. If several elements are minimal,
+// a sequential stream returns the first one.
+func (s Stream[T]) Min(cmp func(a, b T) int) *Optional[T] { return s.impl.Min(cmp) }
 
 // Max returns the maximum element of this stream according to the
-// provided Less.
-func (s Stream[T]) Max(less Less[T]) *Optional[T] { return s.impl.Max(less) }
+// provided comparison function (see Min). If several elements are
+// maximal, a sequential stream returns the first one.
+func (s Stream[T]) Max(cmp func(a, b T) int) *Optional[T] { return s.impl.Max(cmp) }
 
 // Count returns the count of elements in this stream.
 func (s Stream[T]) Count() int { return s.impl.Count() }

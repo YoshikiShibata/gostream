@@ -399,15 +399,13 @@ func TestStream_Min(t *testing.T) {
 			}
 		}
 
-		less := func(t1, t2 int) bool { return t1 < t2 }
-
 		for _, parallel := range [...]bool{false, true} {
 			s := Of(data...)
 			if parallel {
 				s = s.Parallel()
 			}
 
-			min := s.Min(less)
+			min := s.Min(cmp.Compare[int])
 			if min.IsPresent() != tc.present {
 				t.Errorf("min.IsPresent() is %t, want %t",
 					min.IsPresent(), tc.present)
@@ -448,15 +446,13 @@ func TestStream_Max(t *testing.T) {
 			}
 		}
 
-		less := func(t1, t2 int) bool { return t1 < t2 }
-
 		for _, parallel := range [...]bool{false, true} {
 			s := Of(data...)
 			if parallel {
 				s = s.Parallel()
 			}
 
-			max := s.Max(less)
+			max := s.Max(cmp.Compare[int])
 			if max.IsPresent() != tc.present {
 				t.Errorf("max.IsPresent() is %t, want %t",
 					max.IsPresent(), tc.present)

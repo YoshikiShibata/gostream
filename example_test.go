@@ -111,9 +111,7 @@ func TestExample_00(t *testing.T) {
 	})
 
 	t.Run("Max", func(t *testing.T) {
-		largest := Of(words...).Max(func(t1, t2 string) bool {
-			return t1 < t2
-		})
+		largest := Of(words...).Max(strings.Compare)
 		if largest.IsPresent() {
 			t.Logf("largest: %s\n", largest.Get())
 		}
@@ -388,10 +386,10 @@ func TestExample_RandomNumbers(t *testing.T) {
 
 func TestExample_Pi(t *testing.T) {
 	result := CollectByCollector(
-		RangeClosed[float64](0, 100_000).Parallel(),
+		RangeClosed(0, 100_000).Parallel(),
 		SummingCollector(
-			func(k float64) float64 {
-				return 4 * math.Pow(-1, k) / (2*k + 1)
+			func(k int) float64 {
+				return 4 * math.Pow(-1, float64(k)) / (2*float64(k) + 1)
 			}),
 	)
 	t.Logf("%v", result)

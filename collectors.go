@@ -4,7 +4,6 @@ package gostream
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/YoshikiShibata/gostream/function"
@@ -329,26 +328,45 @@ func ToMapCollector[T any, K comparable, U any](
 	}
 }
 
-// SummarizingCollector returns a Collector which applies an
-// number-producing mapping function to each input element, and returns summary
-// statistics for the resulting values.
-func SummarizingCollector[T any, R Number](
-	mapper function.Function[T, R],
-) *Collector[T, *SummaryStatistics[R], *SummaryStatistics[R]] {
-	return &Collector[T, *SummaryStatistics[R], *SummaryStatistics[R]]{
-		supplier: NewSummaryStatistics[R],
-		accumulator: func(i *SummaryStatistics[R], t T) {
-			i.accept(mapper(t))
+// SummarizingInt64Collector returns a Collector which applies an
+// int64-producing mapping function to each input element, and returns
+// summary statistics for the resulting values.
+func SummarizingInt64Collector[T any](
+	mapper function.Function[T, int64],
+) *Collector[T, *Int64SummaryStatistics, *Int64SummaryStatistics] {
+	return &Collector[T, *Int64SummaryStatistics, *Int64SummaryStatistics]{
+		supplier: func() *Int64SummaryStatistics {
+			return new(Int64SummaryStatistics)
 		},
-		combiner: func(l *SummaryStatistics[R],
-			r *SummaryStatistics[R],
-		) *SummaryStatistics[R] {
-			l.combine(r)
+		accumulator: func(s *Int64SummaryStatistics, t T) {
+			s.Accept(mapper(t))
+		},
+		combiner: func(l, r *Int64SummaryStatistics) *Int64SummaryStatistics {
+			l.Combine(r)
 			return l
 		},
-		finisher: func(i *SummaryStatistics[R]) *SummaryStatistics[R] {
-			return i
+		finisher: Identity[*Int64SummaryStatistics],
+	}
+}
+
+// SummarizingFloat64Collector returns a Collector which applies a
+// float64-producing mapping function to each input element, and returns
+// summary statistics for the resulting values.
+func SummarizingFloat64Collector[T any](
+	mapper function.Function[T, float64],
+) *Collector[T, *Float64SummaryStatistics, *Float64SummaryStatistics] {
+	return &Collector[T, *Float64SummaryStatistics, *Float64SummaryStatistics]{
+		supplier: func() *Float64SummaryStatistics {
+			return new(Float64SummaryStatistics)
 		},
+		accumulator: func(s *Float64SummaryStatistics, t T) {
+			s.Accept(mapper(t))
+		},
+		combiner: func(l, r *Float64SummaryStatistics) *Float64SummaryStatistics {
+			l.Combine(r)
+			return l
+		},
+		finisher: Identity[*Float64SummaryStatistics],
 	}
 }
 
@@ -378,9 +396,9 @@ func SummingCollector[T any, R Number](
 // CountingCollector returns a Collector accepting elements of type T that
 // counts the number of input elements. If no elements are present, the result
 // is 0.
-func CountingCollector[T any]() *Collector[T, *int64, int64] {
-	return SummingCollector[T, int64](
-		func(t T) int64 { return 1 },
+func CountingCollector[T any]() *Collector[T, *int, int] {
+	return SummingCollector[T, int](
+		func(t T) int { return 1 },
 	)
 }
 
@@ -442,63 +460,44 @@ func ReducingToOptionalCollector[T any](
 }
 
 // MaxByCollector returns a Collector that produces the maximal element
-// according to a given Less, described as an *Optional[T].
+// according to a given comparison function (see Stream.Max), described as
+// an *Optional[T].
 func MaxByCollector[T any](
-	less Less[T],
+	cmp func(a, b T) int,
 ) *Collector[T, *Optional[T], *Optional[T]] {
 	return ReducingToOptionalCollector[T](
 		func(a, b T) T {
-			if less(a, b) {
-				return b
-			} else {
+			if cmp(a, b) >= 0 {
 				return a
 			}
+			return b
 		},
 	)
 }
 
 // MinByCollector returns a Collector that produces the minimal element
-// according to a given Less, described as an *Optional[T].
+// according to a given comparison function (see Stream.Min), described as
+// an *Optional[T].
 func MinByCollector[T any](
-	less Less[T],
+	cmp func(a, b T) int,
 ) *Collector[T, *Optional[T], *Optional[T]] {
 	return ReducingToOptionalCollector[T](
 		func(a, b T) T {
-			if less(a, b) {
+			if cmp(a, b) <= 0 {
 				return a
-			} else {
-				return b
 			}
+			return b
 		},
 	)
 }
 
-// AveragingInt64Collector returns a Collector that produces the arithmetic mean of an
-// an int64-valued function applied to the input elements. If no elements are
-// present, the result is 0.
+// AveragingInt64Collector returns a Collector that produces the arithmetic
+// mean of an int64-valued function applied to the input elements. If no
+// elements are present, the result is 0.
 func AveragingInt64Collector[T any](
 	mapper function.Function[T, int64],
-) *Collector[T, *[2]int64, float64] {
-	return &Collector[T, *[2]int64, float64]{
-		supplier: func() *[2]int64 {
-			return new([2]int64)
-		},
-		accumulator: func(a *[2]int64, t T) {
-			(*a)[0] += mapper(t)
-			(*a)[1] += 1
-		},
-		combiner: func(a, b *[2]int64) *[2]int64 {
-			(*a)[0] += (*b)[0]
-			(*a)[1] += (*b)[1]
-			return a
-		},
-		finisher: func(a *[2]int64) float64 {
-			if (*a)[1] == 0 {
-				return 0
-			}
-			return float64((*a)[0]) / float64((*a)[1])
-		},
-	}
+) *Collector[T, *Int64SummaryStatistics, float64] {
+	return averaging(SummarizingInt64Collector(mapper), (*Int64SummaryStatistics).Average)
 }
 
 // AveragingFloat64Collector returns a Collector that produces the arithmetic
@@ -507,61 +506,16 @@ func AveragingInt64Collector[T any](
 // (compensated) summation to reduce the accumulated rounding error.
 func AveragingFloat64Collector[T any](
 	mapper function.Function[T, float64],
-) *Collector[T, *[4]float64, float64] {
-	// sumWithCompensation incorporates a new float64 value using Kahan
-	// summation/compensation summation.
-	//
-	// High-order bits of the sum are in (*intermediateSum)[0], the negated
-	// low-order bits of the sum are in (*intermediateSum)[1], any additional
-	// elements are application-specific. The compensated sum is therefore
-	// (*intermediateSum)[0] - (*intermediateSum)[1].
-	sumWithCompensation := func(intermediateSum *[4]float64, value float64) {
-		tmp := value - (*intermediateSum)[1]
-		sum := (*intermediateSum)[0]
-		velvel := sum + tmp
-		(*intermediateSum)[1] = (velvel - sum) - tmp
-		(*intermediateSum)[0] = velvel
-	}
+) *Collector[T, *Float64SummaryStatistics, float64] {
+	return averaging(SummarizingFloat64Collector(mapper), (*Float64SummaryStatistics).Average)
+}
 
-	// If the compensated sum is spuriously NaN from accumulating one or
-	// more same-signed infinite values, return the correctly-signed infinity
-	// stored in the simple sum.
-	computeFinalSum := func(summands *[4]float64) float64 {
-		// Better error bounds to subtract the negated low-order bits
-		// (JDK-8214761).
-		tmp := (*summands)[0] - (*summands)[1]
-		simpleSum := (*summands)[3]
-		if math.IsNaN(tmp) &&
-			(math.IsInf(simpleSum, 1) || math.IsInf(simpleSum, -1)) {
-			return simpleSum
-		}
-		return tmp
-	}
-
-	return &Collector[T, *[4]float64, float64]{
-		supplier: func() *[4]float64 {
-			return new([4]float64)
-		},
-		accumulator: func(a *[4]float64, t T) {
-			val := mapper(t)
-
-			sumWithCompensation(a, val)
-			(*a)[2]++
-			(*a)[3] += val
-		},
-		combiner: func(a, b *[4]float64) *[4]float64 {
-			sumWithCompensation(a, (*b)[0])
-			// Subtract the negated compensation of b (JDK-8214761).
-			sumWithCompensation(a, -(*b)[1])
-			(*a)[2] += (*b)[2]
-			(*a)[3] += (*b)[3]
-			return a
-		},
-		finisher: func(a *[4]float64) float64 {
-			if (*a)[2] == 0 {
-				return 0
-			}
-			return computeFinalSum(a) / (*a)[2]
-		},
+// averaging replaces the finisher of a summarizing collector with average.
+func averaging[T, A any](c *Collector[T, A, A], average func(A) float64) *Collector[T, A, float64] {
+	return &Collector[T, A, float64]{
+		supplier:    c.supplier,
+		accumulator: c.accumulator,
+		combiner:    c.combiner,
+		finisher:    average,
 	}
 }

@@ -42,7 +42,7 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
 | `files.go` | `FileLines`, a lazy and single-use `seqStream`. The file is closed on exhaustion, on short-circuit, or by `Close()`. Read errors panic with a wrapped error (like Java's `UncheckedIOException`). |
 | `collector.go`, `collectors.go` | `Collector[T, A, R]` and the `*Collector` constructors used with `CollectByCollector`. |
 | `optional.go`, `optional_func.go` | `Optional[T]` (returned as `*Optional[T]`). |
-| `builder.go`, `statistics.go`, `comparable.go`, `number.go`, `alg.go`, `function.go` | Builder, summary statistics, `Less`, `Number` constraint, misc. |
+| `builder.go`, `statistics.go`, `comparable.go`, `number.go`, `function.go` | Builder, `Int64SummaryStatistics` / `Float64SummaryStatistics` (with the shared Kahan `compensatedSum`), `Comparable`, the `Integer` / `Number` constraints, `Identity`. Comparators are plain `func(a, b T) int`, as in `slices.SortFunc`. |
 | `function/` | Java-like functional types: `Function`, `BiFunction`, `Predicate`, `Consumer`, `BiConsumer`, `Supplier`, `UnaryOperator`, `BinaryOperator`. |
 
 ## Invariants (do not break)
