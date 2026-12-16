@@ -263,14 +263,14 @@ func (s *seqStream[T]) ReduceToOptional(
 	return OptionalEmpty[T]()
 }
 
-func (s *seqStream[T]) Min(less Less[T]) *Optional[T] {
+func (s *seqStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
 	foundAny := false
 	var result T
 	s.seq(func(v T) bool {
 		if !foundAny {
 			foundAny = true
 			result = v
-		} else if less(v, result) {
+		} else if cmp(v, result) < 0 {
 			result = v
 		}
 		return true
@@ -281,14 +281,14 @@ func (s *seqStream[T]) Min(less Less[T]) *Optional[T] {
 	return OptionalEmpty[T]()
 }
 
-func (s *seqStream[T]) Max(less Less[T]) *Optional[T] {
+func (s *seqStream[T]) Max(cmp func(a, b T) int) *Optional[T] {
 	foundAny := false
 	var result T
 	s.seq(func(v T) bool {
 		if !foundAny {
 			foundAny = true
 			result = v
-		} else if less(result, v) {
+		} else if cmp(v, result) > 0 {
 			result = v
 		}
 		return true

@@ -101,9 +101,6 @@ func TestOptional_Accessors(t *testing.T) {
 	if got := empty.OrElseGet(func() int { return 1 }); got != 1 {
 		t.Errorf("empty.OrElseGet = %d, want 1", got)
 	}
-	if got := present.OrElsePanic(); got != 7 {
-		t.Errorf("present.OrElsePanic() = %d, want 7", got)
-	}
 	if got := present.Or(func() *Optional[int] { return OptionalOf(1) }).Get(); got != 7 {
 		t.Errorf("present.Or = %d, want 7", got)
 	}
@@ -144,9 +141,8 @@ func TestOptional_IfPresent(t *testing.T) {
 
 func TestOptional_PanicsWhenEmpty(t *testing.T) {
 	for name, f := range map[string]func(){
-		"Get":         func() { OptionalEmpty[int]().Get() },
-		"OrElsePanic": func() { OptionalEmpty[int]().OrElsePanic() },
-		"Or nil":      func() { OptionalEmpty[int]().Or(func() *Optional[int] { return nil }) },
+		"Get":    func() { OptionalEmpty[int]().Get() },
+		"Or nil": func() { OptionalEmpty[int]().Or(func() *Optional[int] { return nil }) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

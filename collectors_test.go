@@ -3,6 +3,7 @@
 package gostream
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/big"
@@ -239,9 +240,7 @@ func TestCollectors_GroupingByCollector(t *testing.T) {
 					}
 					return "odd"
 				},
-				MaxByCollector(func(x, y int) bool {
-					return x < y
-				})),
+				MaxByCollector(cmp.Compare[int])),
 		)
 		want := "map[even:Optional[10] odd:Optional[9]]"
 		resultStr := fmt.Sprintf("%v", result)
@@ -260,9 +259,7 @@ func TestCollectors_GroupingByCollector(t *testing.T) {
 					}
 					return "odd"
 				},
-				MinByCollector(func(x, y int) bool {
-					return x < y
-				})),
+				MinByCollector(cmp.Compare[int])),
 		)
 		want := "map[even:Optional[2] odd:Optional[1]]"
 		resultStr := fmt.Sprintf("%v", result)
@@ -333,7 +330,7 @@ func TestCollectors_ToMapCollector(t *testing.T) {
 	}
 }
 
-func TestCollectors_SummarizingCollector(t *testing.T) {
+func TestCollectors_SummarizingInt64Collector(t *testing.T) {
 	count := 1000
 	s := Iterate(1, func(t int) int {
 		return t + 1
@@ -341,27 +338,27 @@ func TestCollectors_SummarizingCollector(t *testing.T) {
 
 	result := CollectByCollector(
 		s,
-		SummarizingCollector(func(i int) int {
-			return i
+		SummarizingInt64Collector(func(i int) int64 {
+			return int64(i)
 		}),
 	)
 
-	if result.GetCount() != int64(count) {
-		t.Errorf("result.GetCount() is %d, want %d", result.GetCount(), count)
+	if result.Count() != count {
+		t.Errorf("result.Count() is %d, want %d", result.Count(), count)
 	}
-	if result.GetMin() != 1 {
-		t.Errorf("result.GetMin() is %d, want 1", result.GetMin())
+	if result.Min() != 1 {
+		t.Errorf("result.Min() is %d, want 1", result.Min())
 	}
-	if result.GetMax() != int64(count) {
-		t.Errorf("result.GetMax() is %d, want %d", result.GetMax(), count)
+	if result.Max() != int64(count) {
+		t.Errorf("result.Max() is %d, want %d", result.Max(), count)
 	}
 	wantSum := (1 + count) * count / 2
-	if result.GetSum() != int64(wantSum) {
-		t.Errorf("result.GetSum() is %d, want %d", result.GetSum(), wantSum)
+	if result.Sum() != int64(wantSum) {
+		t.Errorf("result.Sum() is %d, want %d", result.Sum(), wantSum)
 	}
 	wantAverage := float64(wantSum) / float64(count)
-	if result.GetAverage() != wantAverage {
-		t.Errorf("result.GetAverage() is %e, want %e", result.GetAverage(), wantAverage)
+	if result.Average() != wantAverage {
+		t.Errorf("result.Average() is %e, want %e", result.Average(), wantAverage)
 	}
 	t.Logf("result : %v\n", result)
 }
@@ -500,7 +497,7 @@ func TestCollectors_AveragingFloat64Collector_Compensation(t *testing.T) {
 // compensation term regardless of how a parallel stream splits its input.
 func TestCollectors_AveragingFloat64Collector_CombinerCompensation(t *testing.T) {
 	c := AveragingFloat64Collector(func(v float64) float64 { return v })
-	partial := func(values ...float64) *[4]float64 {
+	partial := func(values ...float64) *Float64SummaryStatistics {
 		a := c.Supplier()()
 		for _, v := range values {
 			c.Accumulator()(a, v)

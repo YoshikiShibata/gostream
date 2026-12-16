@@ -7,6 +7,28 @@ Java style.
 
 **CAUTION**: This package was not intended for practical use. I created it to explore whether a Java-like Stream API could be implemented using Go generics, and I do not recommend using it in production.
 
+## Breaking changes in v0.2.0
+
+- `Stream.Min` / `Stream.Max` and `MinByCollector` / `MaxByCollector` take a
+  three-way comparison function `func(a, b T) int` (like `Sorted` and
+  `slices.SortFunc`, e.g. `cmp.Compare[int]`) instead of `Less[T]`, which
+  was removed.
+- The top-level `Min` / `Max` accept any `cmp.Ordered` type (including
+  `string`) and follow the built-in `min` / `max` (a NaN makes the result
+  NaN).
+- `Range` / `RangeClosed` accept integer types only (the new `Integer`
+  constraint), and `RangeClosed` stops at the largest value of the type
+  instead of overflowing.
+- `SummaryStatistics` and `SummarizingCollector` were replaced by
+  `Int64SummaryStatistics` / `SummarizingInt64Collector` and
+  `Float64SummaryStatistics` / `SummarizingFloat64Collector`, so floating-point
+  values are no longer truncated. The accessors are `Count`, `Sum`, `Min`,
+  `Max`, `Average` (no `Get` prefix), and the zero value is ready to use.
+- `CountingCollector` produces an `int`, like `Stream.Count`.
+- `AveragingInt64Collector` / `AveragingFloat64Collector` use the summary
+  statistics types as their intermediate type.
+- `Optional.OrElsePanic` was removed; use `Get`.
+
 ## `Stream` struct
 
 `Stream[T]` is a generic struct that wraps an internal implementation
@@ -16,8 +38,8 @@ Java style.
 - `Of` function creates a `Stream` from values.
 - `Builder[T]` can be used to create a `Stream` by adding elements (`Add`, then `Build`).
 - `FileLines` function returns a `Stream` of lines of a file.
-- `Range` function returns a `Stream` by an incremental step of 1.
-- `RangeClosed` function returns a `Stream` by an incremental step of 1.
+- `Range` function returns a `Stream` of integers by an incremental step of 1.
+- `RangeClosed` function returns a `Stream` of integers by an incremental step of 1.
 - `Empty`, `Iterate`, `IterateN`, `Generate`, `Concat` also return a `Stream`.
 
 `Stream[T]` provides the following methods (non-generic):
@@ -65,7 +87,9 @@ they combine multiple `Stream`s):
 - `Sorted` (constraint: `cmp.Ordered`)
 - `CollectByCollector`
 - `Concat`
-- `Sum`, `Min`, `Max` (constraint: `Number`)
+- `Min`, `Max` (constraint: `cmp.Ordered`)
+- `Sum` (constraint: `Number`)
+- `Range`, `RangeClosed` (constraint: `Integer`)
 
 ## Examples
 
@@ -268,7 +292,7 @@ For `CollectByCollector` function, following functions as a `Collector` are prov
 - `PartitioningByCollector`
 - `ToMapCollector`
 - `ToUniqueKeysMapCollector`
-- `SummarizingCollector`
+- `SummarizingInt64Collector`, `SummarizingFloat64Collector`
 - `SummingCollector`
 - `CountingCollector`
 - `ReducingCollector`
@@ -278,6 +302,26 @@ For `CollectByCollector` function, following functions as a `Collector` are prov
 - `AveragingInt64Collector`
 - `AveragingFloat64Collector`
 
+### Min / Max and summary statistics
+
+```go
+type person struct {
+    name string
+    age  int
+}
+people := gostream.Of(person{"alice", 31}, person{"bob", 25}, person{"carol", 31})
+
+oldest := people.Max(func(a, b person) int { return cmp.Compare(a.age, b.age) })
+// oldest.Get() == person{"alice", 31} (the first of the maximal elements)
+
+_ = gostream.Max(gostream.Of("pear", "fig")).Get() // "pear"
+
+stats := gostream.CollectByCollector(
+    gostream.Of(1.5, 2.25, -0.75),
+    gostream.SummarizingFloat64Collector(func(v float64) float64 { return v }))
+// stats.Count() == 3, stats.Sum() == 3, stats.Min() == -0.75, stats.Max() == 2.25
+```
+
 ## `Optional`
 
 Terminal operations that may not produce a value (`Min`, `Max`, `FindFirst`,
@@ -286,7 +330,7 @@ Terminal operations that may not produce a value (`Min`, `Max`, `FindFirst`,
 
 - `OptionalOf`, `OptionalEmpty` create an `Optional`.
 - `Get`, `IsPresent`, `IsEmpty`, `IfPresent`, `IfPresentOrElse`, `Filter`,
-  `Or`, `Stream`, `OrElse`, `OrElseGet`, `OrElsePanic` are methods.
+  `Or`, `Stream`, `OrElse`, `OrElseGet` are methods.
 - `OptionalMap` and `OptionalFlatMap` are top-level functions.
 
 ```go

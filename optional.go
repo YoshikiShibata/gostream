@@ -107,14 +107,6 @@ func (o *Optional[T]) OrElseGet(supplier function.Supplier[T]) T {
 	return supplier()
 }
 
-// OrElsePanic returns a value if the value is present, otherwise panics.
-func (o *Optional[T]) OrElsePanic() T {
-	if o.present {
-		return o.value
-	}
-	panic("no value is present")
-}
-
 // String returns a non-empty string representation of this Optional
 // suitable for debugging. The exact presentation format is unspecified
 // and may vary between implementations and versions.

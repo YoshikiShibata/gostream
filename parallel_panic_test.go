@@ -106,8 +106,8 @@ func TestParallel_CallbackPanicReachesCaller(t *testing.T) {
 		"ReduceToOptional": func() {
 			src().ReduceToOptional(func(a, b int) int { boomAt(b); return a + b })
 		},
-		"Min":       func() { src().Min(func(a, b int) bool { boomAt(a); return a < b }) },
-		"Max":       func() { src().Max(func(a, b int) bool { boomAt(b); return a < b }) },
+		"Min":       func() { src().Min(func(a, b int) int { boomAt(a); return a - b }) },
+		"Max":       func() { src().Max(func(a, b int) int { boomAt(b); return a - b }) },
 		"AnyMatch":  func() { src().AnyMatch(boomPredicate(false)) },
 		"AllMatch":  func() { src().AllMatch(boomPredicate(true)) },
 		"NoneMatch": func() { src().NoneMatch(boomPredicate(false)) },

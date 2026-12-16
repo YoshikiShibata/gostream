@@ -842,53 +842,45 @@ func Sum[T Number](stream Stream[T]) T {
 // Range returns a sequential ordered Stream from startInclusive to
 // endExclusive (exclusive) by an incremental step of 1. The stream is
 // empty if endExclusive is not greater than startInclusive.
-func Range[T Number](
-	startInclusive T,
-	endExclusive T,
-) Stream[T] {
-	if endExclusive <= startInclusive {
-		return Empty[T]()
-	}
-	return Iterate(
-		startInclusive,
-		func(t T) T {
-			return t + 1
+func Range[T Integer](startInclusive, endExclusive T) Stream[T] {
+	return Stream[T]{impl: &seqStream[T]{
+		seq: func(yield func(T) bool) {
+			for v := startInclusive; v < endExclusive; v++ {
+				if !yield(v) {
+					return
+				}
+			}
 		},
-	).Limit(int(endExclusive - startInclusive))
+	}}
 }
 
 // RangeClosed returns a sequential ordered Stream from startInclusive to
 // endInclusive (inclusive) by an incremental step of 1. The stream is
-// empty if endInclusive is less than startInclusive.
-func RangeClosed[T Number](
-	startInclusive T,
-	endInclusive T,
-) Stream[T] {
-	if endInclusive < startInclusive {
-		return Empty[T]()
-	}
-	return Iterate(
-		startInclusive,
-		func(t T) T {
-			return t + 1
+// empty if endInclusive is less than startInclusive. It stops at
+// endInclusive even if that is the largest value of T.
+func RangeClosed[T Integer](startInclusive, endInclusive T) Stream[T] {
+	return Stream[T]{impl: &seqStream[T]{
+		seq: func(yield func(T) bool) {
+			if endInclusive < startInclusive {
+				return
+			}
+			for v := startInclusive; ; v++ {
+				if !yield(v) || v == endInclusive {
+					return
+				}
+			}
 		},
-	).Limit(int(endInclusive - startInclusive + 1))
+	}}
 }
 
-// Max returns the maximum element of a stream.
-func Max[T Number](
-	stream Stream[T],
-) *Optional[T] {
-	return stream.Max(func(x, y T) bool {
-		return x < y
-	})
+// Max returns the maximum element of stream, using the built-in max: for
+// floating-point types, the result is NaN if any element is NaN.
+func Max[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	return stream.ReduceToOptional(func(a, b T) T { return max(a, b) })
 }
 
-// Min returns the minimum element of a stream.
-func Min[T Number](
-	stream Stream[T],
-) *Optional[T] {
-	return stream.Min(func(x, y T) bool {
-		return x < y
-	})
+// Min returns the minimum element of stream, using the built-in min: for
+// floating-point types, the result is NaN if any element is NaN.
+func Min[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	return stream.ReduceToOptional(func(a, b T) T { return min(a, b) })
 }
