@@ -12,7 +12,7 @@ and clean design matter more than production hardening.
   - `iter.Seq` / range-over-func for the sequential implementation
 - Dependencies: only `golang.org/x/text` (used by `usecase_test.go`). Use the stdlib (`slices`, `maps`, `cmp`)
   rather than `golang.org/x/exp`. Ask before adding any dependency.
-- CI: `.github/workflows/test.yml` runs gofmt / `go vet` / `go mod tidy -diff`, then `go test -race ./...` on Go 1.27
+- CI: `.github/workflows/test.yml` runs gofmt / `go vet` / `go mod tidy -diff` / staticcheck (pinned v0.8.2), then `go test -race ./...` on Go 1.27
   with `GOMAXPROCS` 1 and 4, for pushes and PRs to `master`. Actions are pinned to commit SHAs.
 
 ## Commands
@@ -24,7 +24,7 @@ gofmt -l .                                # list unformatted files
 go test -race ./...                       # what CI runs
 go test -race -run 'TestNoGoroutines' .   # invariant: no goroutines without Parallel()
 ./run_tests.bash                          # gofmt check + vet + go test -race for GOMAXPROCS 1..256
-GOTOOLCHAIN=go1.27.0 staticcheck ./...    # staticcheck can't read go1.28-devel export data; run it on 1.27
+GOTOOLCHAIN=go1.27.0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...  # as in CI; needs Go 1.27, not go1.28-devel
 go test -run '^$' -bench . -benchmem      # benchmarks (benchmark_test.go); benchstat is installed
 ```
 

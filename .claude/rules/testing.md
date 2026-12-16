@@ -24,7 +24,8 @@ paths:
   `stream_test.go` / `stream_func_test.go`. Put benchmarks in `benchmark_test.go`. README snippets live in
   `example_test.go` as `Example*` functions (package `gostream_test`) with `// Output:` comments, so a README change
   goes with a matching Example. Longer scenarios from Java books go in `usecase_test.go`.
-- `GOTOOLCHAIN=go1.27.0 staticcheck ./...` must be clean, test files included.
+- staticcheck must be clean, test files included. CI enforces it (pinned v0.8.2); run it locally with
+  `GOTOOLCHAIN=go1.27.0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...`.
 - Use `testdata/alice.txt` for file-based tests, and `t.TempDir()` for generated files.
 - Everything must pass `go test -race ./...` and also with `GOMAXPROCS=1` and a high value (e.g. 64). No flaky
   timing-based assertions.
