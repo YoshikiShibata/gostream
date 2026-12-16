@@ -24,7 +24,7 @@ gofmt -l .                                # list unformatted files
 go test -race ./...                       # what CI runs
 go test -race -run 'TestNoGoroutines' .   # invariant: no goroutines without Parallel()
 ./run_tests.bash                          # gofmt check + vet + go test -race for GOMAXPROCS 1..256
-GOTOOLCHAIN=go1.27.0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...  # as in CI; needs Go 1.27, not go1.28-devel
+GOTOOLCHAIN=go1.27.5 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...  # as in CI; needs Go 1.27, not go1.28-devel
 go test -run '^$' -bench . -benchmem      # benchmarks (benchmark_test.go); benchstat is installed
 ```
 
