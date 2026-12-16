@@ -4,7 +4,10 @@ package gostream
 
 import (
 	"cmp"
+	"fmt"
 	"math"
+	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -98,5 +101,50 @@ func TestRange_IntegerBounds(t *testing.T) {
 	// Short-circuiting stops the iteration.
 	if got := RangeClosed(0, math.MaxInt).Limit(3).Count(); got != 3 {
 		t.Errorf("RangeClosed(0, MaxInt).Limit(3).Count() = %d, want 3", got)
+	}
+}
+
+// Min and Max, as methods and as top-level functions, on random data of
+// several sizes, sequential and parallel.
+func TestMinMax_RandomData(t *testing.T) {
+	seed := rand.Uint64()
+	t.Logf("seed %d", seed)
+	r := rand.New(rand.NewPCG(seed, seed))
+
+	for _, size := range []int{0, 1, 1000} {
+		data := make([]int, size)
+		for i := range data {
+			data[i] = r.Int()
+		}
+
+		for _, parallel := range []bool{false, true} {
+			src := func() Stream[int] {
+				s := Of(data...)
+				if parallel {
+					s = s.Parallel()
+				}
+				return s
+			}
+			ops := map[string]struct {
+				f    func() *Optional[int]
+				want func([]int) int
+			}{
+				"Stream.Min": {func() *Optional[int] { return src().Min(cmp.Compare[int]) }, slices.Min[[]int]},
+				"Stream.Max": {func() *Optional[int] { return src().Max(cmp.Compare[int]) }, slices.Max[[]int]},
+				"Min":        {func() *Optional[int] { return Min(src()) }, slices.Min[[]int]},
+				"Max":        {func() *Optional[int] { return Max(src()) }, slices.Max[[]int]},
+			}
+			for name, op := range ops {
+				t.Run(fmt.Sprintf("%s/size=%d/parallel=%v", name, size, parallel), func(t *testing.T) {
+					got := op.f()
+					if got.IsPresent() != (size > 0) {
+						t.Fatalf("IsPresent() = %v, want %v", got.IsPresent(), size > 0)
+					}
+					if size > 0 && got.Get() != op.want(data) {
+						t.Errorf("got %d, want %d", got.Get(), op.want(data))
+					}
+				})
+			}
+		}
 	}
 }

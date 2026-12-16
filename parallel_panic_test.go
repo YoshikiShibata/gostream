@@ -3,8 +3,11 @@
 package gostream
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -194,4 +197,27 @@ func TestFlatMap_ParallelConsumedInnerStreamPanics(t *testing.T) {
 			Of(1, 2).Parallel().FlatMap(func(int) Stream[int] { return inner }).Count()
 		})
 	})
+}
+
+// A read error of FileLines happens in the source goroutine of a parallel
+// stream. It must reach the caller as the same wrapped error.
+func TestFileLines_ParallelReadErrorReachesCaller(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "too_long.txt")
+	long := strings.Repeat("x", maxLineLength+1)
+	if err := os.WriteFile(path, []byte("first\n"+long+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	assertPanicsOnCaller(t,
+		func(r any) bool {
+			err, ok := r.(error)
+			return ok && errors.Is(err, bufio.ErrTooLong)
+		},
+		func() {
+			s, err := FileLines(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Parallel().Count()
+		})
 }
