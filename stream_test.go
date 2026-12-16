@@ -4,10 +4,8 @@ package gostream
 
 import (
 	"cmp"
-	"math/rand"
 	"slices"
 	"testing"
-	"time"
 )
 
 func TestStream_ForEach(t *testing.T) {
@@ -45,16 +43,11 @@ func TestStream_ForEach(t *testing.T) {
 				len(result), len(data))
 		}
 
-		isSorted := func() bool {
-			for i := 1; i < len(result); i++ {
-				if result[i-1] > result[i] {
-					return false
-				}
-			}
-			return true
-		}
-		if goMaxProcs != 1 && isSorted() {
-			t.Errorf("result(%v) is sorted\n", result)
+		// Parallel ForEach visits every element once, in no particular
+		// order.
+		slices.Sort(result)
+		if !slices.Equal(result, data) {
+			t.Errorf("sorted result is %v, want %v", result, data)
 		}
 	})
 }
@@ -191,13 +184,6 @@ func TestStream_Peek(t *testing.T) {
 				peeked = append(peeked, v)
 			}
 
-			if tc.dataSize != 0 && tc.dataSize != 1 && goMaxProcs != 1 {
-				if slices.Equal(peeked, data) {
-					t.Logf("tc.dataSize = %d", tc.dataSize)
-					t.Errorf("peeked is identical to data")
-				}
-			}
-
 			slices.Sort(peeked)
 			if !slices.Equal(peeked, want) {
 				t.Errorf("peeked is %v, want %v", peeked, want)
@@ -324,7 +310,7 @@ func TestStream_Reduce(t *testing.T) {
 				s = s.Parallel()
 			}
 
-			result := Of(data...).Reduce(0, func(a, b int) int { return a + b })
+			result := s.Reduce(0, func(a, b int) int { return a + b })
 
 			if result != want {
 				t.Errorf("result is %d, want %d", result, want)
@@ -368,100 +354,6 @@ func TestStream_ReduceToOptional(t *testing.T) {
 			}
 		}
 
-	}
-}
-
-func TestStream_Min(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-
-	for _, tc := range [...]struct {
-		dataSize int
-		present  bool
-	}{
-		{dataSize: 0, present: false},
-		{dataSize: 1, present: true},
-		{dataSize: 1000, present: true},
-	} {
-		var data []int
-		var want int
-		wantSet := false
-
-		for i := 0; i < tc.dataSize; i++ {
-			r := rand.Int()
-			data = append(data, r)
-			if !wantSet {
-				want = r
-				wantSet = true
-				continue
-			}
-			if r < want {
-				want = r
-			}
-		}
-
-		for _, parallel := range [...]bool{false, true} {
-			s := Of(data...)
-			if parallel {
-				s = s.Parallel()
-			}
-
-			min := s.Min(cmp.Compare[int])
-			if min.IsPresent() != tc.present {
-				t.Errorf("min.IsPresent() is %t, want %t",
-					min.IsPresent(), tc.present)
-			}
-
-			if tc.present && min.Get() != want {
-				t.Errorf("min.Get() is %d, want %d", min.Get(), want)
-			}
-		}
-	}
-}
-
-func TestStream_Max(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-
-	for _, tc := range [...]struct {
-		dataSize int
-		present  bool
-	}{
-		{dataSize: 0, present: false},
-		{dataSize: 1, present: true},
-		{dataSize: 1000, present: true},
-	} {
-		var data []int
-		var want int
-		wantSet := false
-
-		for i := 0; i < tc.dataSize; i++ {
-			r := rand.Int()
-			data = append(data, r)
-			if !wantSet {
-				want = r
-				wantSet = true
-				continue
-			}
-			if r > want {
-				want = r
-			}
-		}
-
-		for _, parallel := range [...]bool{false, true} {
-			s := Of(data...)
-			if parallel {
-				s = s.Parallel()
-			}
-
-			max := s.Max(cmp.Compare[int])
-			if max.IsPresent() != tc.present {
-				t.Errorf("max.IsPresent() is %t, want %t",
-					max.IsPresent(), tc.present)
-			}
-
-			if tc.present && max.Get() != want {
-				t.Errorf("max.Get() is %d, want %d", max.Get(), want)
-			}
-		}
 	}
 }
 

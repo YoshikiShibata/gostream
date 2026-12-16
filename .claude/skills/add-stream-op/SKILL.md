@@ -38,7 +38,8 @@ Work through these steps in order. Skip a step only when it clearly doesn't appl
 
 ## 4. Document
 - `README.md`: add the op to the right list (non-generic methods / generic methods / top-level functions /
-  Collectors) and add an `### Examples` entry for any user-visible feature.
+  Collectors) and add an `### Examples` entry for any user-visible feature, with a matching `Example*` function
+  (and `// Output:`) in `example_test.go`.
 
 ## 5. Verify
 - `gofmt -l .` prints nothing, `go vet ./...` is clean.

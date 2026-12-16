@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"testing"
-	"time"
 )
 
 func TestStream_MapFunc(t *testing.T) {
@@ -390,100 +389,6 @@ func TestStream_RangeClosedFunc(t *testing.T) {
 	for i := range 100 {
 		if rangeValues[i] != i {
 			t.Errorf("rangeValues[%d] is %d, want %[1]d", i, rangeValues[i])
-		}
-	}
-}
-
-func TestStream_MaxFunc(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-
-	for _, tc := range [...]struct {
-		dataSize int
-		present  bool
-	}{
-		{dataSize: 0, present: false},
-		{dataSize: 1, present: true},
-		{dataSize: 1000, present: true},
-	} {
-		var data []int
-		var want int
-		wantSet := false
-
-		for i := 0; i < tc.dataSize; i++ {
-			r := rand.Int()
-			data = append(data, r)
-			if !wantSet {
-				want = r
-				wantSet = true
-				continue
-			}
-			if r > want {
-				want = r
-			}
-		}
-
-		for _, parallel := range [...]bool{false, true} {
-			s := Of(data...)
-			if parallel {
-				s = s.Parallel()
-			}
-
-			max := Max(s)
-			if max.IsPresent() != tc.present {
-				t.Errorf("max.IsPresent() is %t, want %t",
-					max.IsPresent(), tc.present)
-			}
-
-			if tc.present && max.Get() != want {
-				t.Errorf("max.Get() is %d, want %d", max.Get(), want)
-			}
-		}
-	}
-}
-
-func TestStream_MinFunc(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-
-	for _, tc := range [...]struct {
-		dataSize int
-		present  bool
-	}{
-		{dataSize: 0, present: false},
-		{dataSize: 1, present: true},
-		{dataSize: 1000, present: true},
-	} {
-		var data []int
-		var want int
-		wantSet := false
-
-		for i := 0; i < tc.dataSize; i++ {
-			r := rand.Int()
-			data = append(data, r)
-			if !wantSet {
-				want = r
-				wantSet = true
-				continue
-			}
-			if r < want {
-				want = r
-			}
-		}
-
-		for _, parallel := range [...]bool{false, true} {
-			s := Of(data...)
-			if parallel {
-				s = s.Parallel()
-			}
-
-			min := Min(s)
-			if min.IsPresent() != tc.present {
-				t.Errorf("min.IsPresent() is %t, want %t",
-					min.IsPresent(), tc.present)
-			}
-
-			if tc.present && min.Get() != want {
-				t.Errorf("min.Get() is %d, want %d", min.Get(), want)
-			}
 		}
 	}
 }

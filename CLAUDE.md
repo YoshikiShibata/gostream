@@ -10,7 +10,7 @@ and clean design matter more than production hardening.
 - Go **1.27** (`go.mod`). The local toolchain may be newer (go1.28-devel). The code relies on:
   - **generic methods on concrete types** (Go 1.27), e.g. `func (s Stream[T]) Map[R any](...) Stream[R]`
   - `iter.Seq` / range-over-func for the sequential implementation
-- Dependencies: only `golang.org/x/text` (used by `example_test.go`). Use the stdlib (`slices`, `maps`, `cmp`)
+- Dependencies: only `golang.org/x/text` (used by `usecase_test.go`). Use the stdlib (`slices`, `maps`, `cmp`)
   rather than `golang.org/x/exp`. Ask before adding any dependency.
 - CI: `.github/workflows/test.yml` runs gofmt / `go vet` / `go mod tidy -diff`, then `go test -race ./...` on Go 1.27
   with `GOMAXPROCS` 1 and 4, for pushes and PRs to `master`. Actions are pinned to commit SHAs.

@@ -29,11 +29,14 @@ func (a equalInt) CompareTo(b equalInt) int {
 	panic("Not Reachable")
 }
 
-func indexEqualInt(s []equalInt, e equalInt) int {
-	return index(s, e)
-	// return index[equalInt](s, e)
-}
-
+// A type implementing Comparable can be used with a function constrained
+// by Comparable[T].
 func TestComparable(t *testing.T) {
-
+	s := []equalInt{3, 1, 4, 1, 5}
+	if got := index(s, 1); got != 1 {
+		t.Errorf("index(s, 1) = %d, want 1", got)
+	}
+	if got := index(s, 9); got != -1 {
+		t.Errorf("index(s, 9) = %d, want -1", got)
+	}
 }

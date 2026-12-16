@@ -23,10 +23,8 @@ func TestCollectors_ToSliceCollector(t *testing.T) {
 	} {
 
 		var data []int
-		var want []int
 		for i := 0; i < tc.dataSize; i++ {
 			data = append(data, i)
-			want = append(want, i)
 		}
 
 		for _, parallel := range [...]bool{false, true} {

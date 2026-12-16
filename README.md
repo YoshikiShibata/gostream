@@ -93,6 +93,9 @@ they combine multiple `Stream`s):
 
 ## Examples
 
+Each snippet below is also an `Example` function in `example_test.go`, so it
+is compiled and its output is checked by `go test`.
+
 ### Map, Filter, Reduce (Java-style chaining)
 
 ```go
@@ -200,12 +203,13 @@ rest := gostream.Of(1, 2, 3, 4, 5, 1, 2).
 ### Parallel execution
 
 ```go
-// Count primes up to 1e6 in parallel.
-primes := gostream.RangeClosed[int64](2, 1e6).
+// Count primes up to 10,000 in parallel.
+primes := gostream.RangeClosed[int64](2, 10_000).
     Parallel().
     Map(func(i int64) *big.Int { return big.NewInt(i) }).
     Filter(func(i *big.Int) bool { return i.ProbablyPrime(1) }).
     Count()
+// primes == 1229
 ```
 
 Notes on parallel streams:
