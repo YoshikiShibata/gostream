@@ -232,6 +232,8 @@ Notes on parallel streams:
   again with the same value on the calling goroutine, so it can be
   recovered as with a sequential stream. Only the first panic is kept, and
   the stack trace shows the terminal operation, not the original call site.
+  Calling `runtime.Goexit` (or `t.FailNow`) in such a function is not
+  supported.
 
 ### Sequential / IsParallel
 
