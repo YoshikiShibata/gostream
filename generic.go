@@ -64,6 +64,65 @@ type genericStream[T any] struct {
 
 	nextReq  chan struct{}
 	nextData chan orderedData[T]
+
+	// fail records the first panic raised by a user callback in any
+	// goroutine of the pipeline. Stages share it with the stages derived
+	// from them.
+	fail *pipelineFailure
+}
+
+// pipelineFailure records the first panic raised in a goroutine of a
+// parallel pipeline. A panic there cannot be recovered by the caller and
+// would crash the program. Instead, the goroutine recovers it, and every
+// stage then behaves as if upstream were exhausted: the pipeline drains
+// and finishes through the normal close protocol. The terminal operation
+// re-panics with the recorded value on the caller's goroutine.
+type pipelineFailure struct {
+	once   sync.Once
+	failed atomic.Bool
+	value  any
+}
+
+func newPipelineFailure() *pipelineFailure { return &pipelineFailure{} }
+
+// record keeps the first panic value; later ones are dropped.
+func (f *pipelineFailure) record(v any) {
+	f.once.Do(func() {
+		f.value = v
+		f.failed.Store(true)
+	})
+}
+
+// hasFailed reports whether a panic has been recorded. It is nil-safe for
+// stages built without a pipelineFailure.
+func (f *pipelineFailure) hasFailed() bool {
+	return f != nil && f.failed.Load()
+}
+
+// recoverPanic records a panic of the calling goroutine. It must be called
+// directly by a deferred call.
+func (f *pipelineFailure) recoverPanic() {
+	if r := recover(); r != nil {
+		f.record(r)
+	}
+}
+
+// adopt records the panic of another pipeline (an input of Concat or an
+// inner stream of FlatMap) as a panic of this one.
+func (f *pipelineFailure) adopt(other *pipelineFailure) bool {
+	if !other.hasFailed() {
+		return false
+	}
+	f.record(other.value)
+	return true
+}
+
+// rethrow re-panics with the recorded value, if any. Terminal operations
+// call it on the caller's goroutine after the pipeline has finished.
+func (f *pipelineFailure) rethrow() {
+	if f.hasFailed() {
+		panic(f.value)
+	}
 }
 
 var (
@@ -84,6 +143,37 @@ func newGenericStream[T any](gs *genericStream[T]) *genericStream[T] {
 
 		nextReq:  make(chan struct{}, gs.parallelCount),
 		nextData: make(chan orderedData[T], gs.parallelCount*2),
+
+		fail: gs.failure(),
+	}
+}
+
+// failure returns the pipelineFailure of gs, creating one for a stage
+// built without it.
+func (gs *genericStream[T]) failure() *pipelineFailure {
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+	if gs.fail == nil {
+		gs.fail = newPipelineFailure()
+	}
+	return gs.fail
+}
+
+// recoverWorker is deferred by every worker of a standard stage. It
+// records a panic of a user callback and wakes the sibling workers, which
+// then finish as if upstream were exhausted. The worker's deferred close()
+// still runs, so the stage finishes normally.
+func (gs *genericStream[T]) recoverWorker() {
+	if r := recover(); r != nil {
+		gs.failure().record(r)
+		gs.wakeSiblings()
+	}
+}
+
+// wakeSiblings closes upstreamDone, if this stage has one.
+func (gs *genericStream[T]) wakeSiblings() {
+	if gs.upstreamDone != nil {
+		gs.upstreamDoneOnce.Do(func() { close(gs.upstreamDone) })
 	}
 }
 
@@ -187,40 +277,50 @@ func (gs *genericStream[T]) getNextReq() bool {
 }
 
 // getPrevData requests one element from upstream and waits for it. It
-// returns false when upstream is exhausted, after waking the sibling
-// workers through upstreamDone.
+// returns false when upstream is exhausted or a goroutine of the pipeline
+// has panicked, after waking the sibling workers through upstreamDone.
 func (gs *genericStream[T]) getPrevData() (orderedData[T], bool) {
+	if gs.fail.hasFailed() {
+		gs.wakeSiblings()
+		return orderedData[T]{}, false
+	}
 	gs.prevReq <- struct{}{}
 	data, ok := <-gs.prevData
-	if !ok && gs.upstreamDone != nil {
-		gs.upstreamDoneOnce.Do(func() { close(gs.upstreamDone) })
+	if !ok {
+		gs.wakeSiblings()
 	}
 	return data, ok
 }
 
 func (gs *genericStream[T]) terminalOp(op function.Consumer[T]) {
+	defer gs.terminalClose()
+	defer gs.failure().recoverPanic()
+
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
 		op(od.data)
 		gs.nextReq <- struct{}{}
 	}
-	gs.terminalClose()
 }
 
 func (gs *genericStream[T]) terminalOpOrderedData(
 	op function.Consumer[orderedData[T]]) {
+	defer gs.terminalClose()
+	defer gs.failure().recoverPanic()
+
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
 		op(od)
 		gs.nextReq <- struct{}{}
 	}
-
-	gs.terminalClose()
 }
 
 // terminalOpMatchOrdered is terminalOpMatch for an operation that needs
 // the encounter order of each element.
 func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T]) bool) {
+	defer gs.terminalClose()
+	defer gs.failure().recoverPanic()
+
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
 		if !match(od) {
@@ -228,11 +328,12 @@ func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T])
 		}
 		gs.nextReq <- struct{}{}
 	}
-
-	gs.terminalClose()
 }
 
 func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
+	defer gs.terminalClose()
+	defer gs.failure().recoverPanic()
+
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
 		if !match(od.data) {
@@ -240,8 +341,6 @@ func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
 		}
 		gs.nextReq <- struct{}{}
 	}
-
-	gs.terminalClose()
 }
 
 func (gs *genericStream[T]) Parallel() streamImpl[T] {
@@ -290,15 +389,16 @@ func (gs *genericStream[T]) IsParallel() bool {
 }
 
 func (gs *genericStream[T]) drain() {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	for gs.getNextReq() {
 		data, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 		gs.nextData <- data
 	}
-	gs.close()
 }
 
 func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T] {
@@ -315,24 +415,23 @@ func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T
 }
 
 func (gs *genericStream[T]) filter(predicate function.Predicate[T]) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	for gs.getNextReq() {
 		od, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 
 		for !predicate(od.data) {
 			od, ok = gs.getPrevData()
 			if !ok {
-				gs.close()
 				return
 			}
 		}
 		gs.nextData <- od
 	}
-
-	gs.close()
 }
 
 // Close cancels the pipeline if no operation has been applied to this
@@ -353,6 +452,8 @@ func (gs *genericStream[T]) Close() {
 
 func (gs *genericStream[T]) ForEach(action function.Consumer[T]) {
 	gs.startTerminal()
+
+	defer gs.failure().rethrow()
 
 	if !gs.parallel {
 		gs.terminalOp(action)
@@ -401,6 +502,8 @@ func (gs *genericStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
 		}
 	}
 
+	gs.failure().rethrow()
+
 	slices.SortFunc(dataSlice, cmp)
 	return newSeqStream(dataSlice...)
 }
@@ -419,16 +522,17 @@ func (gs *genericStream[T]) Peek(action function.Consumer[T]) streamImpl[T] {
 }
 
 func (gs *genericStream[T]) peek(action function.Consumer[T]) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	for gs.getNextReq() {
 		od, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 		action(od.data)
 		gs.nextData <- od
 	}
-	gs.close()
 }
 
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
@@ -452,8 +556,10 @@ func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 }
 
 func (gs *genericStream[T]) limit(maxSize int) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	if maxSize == 0 {
-		gs.close()
 		return
 	}
 
@@ -461,17 +567,14 @@ func (gs *genericStream[T]) limit(maxSize int) {
 	for gs.getNextReq() {
 		data, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 		gs.nextData <- data
 		count--
 		if count == 0 {
-			gs.close()
 			return
 		}
 	}
-	gs.close()
 }
 
 func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
@@ -494,12 +597,14 @@ func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
 }
 
 func (gs *genericStream[T]) skip(n int) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	for gs.getNextReq() {
 		// Skip n elements
 		for n > 0 {
 			_, ok := gs.getPrevData()
 			if !ok {
-				gs.close()
 				return
 			}
 			n--
@@ -507,13 +612,10 @@ func (gs *genericStream[T]) skip(n int) {
 
 		data, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 		gs.nextData <- data
 	}
-
-	gs.close()
 }
 
 func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImpl[T] {
@@ -532,19 +634,19 @@ func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImp
 }
 
 func (gs *genericStream[T]) takeWhile(predicate function.Predicate[T]) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	for gs.getNextReq() {
 		data, ok := gs.getPrevData()
 		if !ok {
-			gs.close()
 			return
 		}
 		if !predicate(data.data) {
-			gs.close()
 			return
 		}
 		gs.nextData <- data
 	}
-	gs.close()
 }
 
 func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImpl[T] {
@@ -563,12 +665,14 @@ func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImp
 }
 
 func (gs *genericStream[T]) dropWhile(predicate function.Predicate[T]) {
+	defer gs.close()
+	defer gs.recoverWorker()
+
 	dropping := true
 	for gs.getNextReq() {
 		for {
 			data, ok := gs.getPrevData()
 			if !ok {
-				gs.close()
 				return
 			}
 			if dropping && predicate(data.data) {
@@ -579,7 +683,6 @@ func (gs *genericStream[T]) dropWhile(predicate function.Predicate[T]) {
 			break
 		}
 	}
-	gs.close()
 }
 
 func (gs *genericStream[T]) ToSlice() []T {
@@ -607,6 +710,7 @@ func (gs *genericStream[T]) ToSlice() []T {
 		result := <-results
 		ods = append(ods, result...)
 	}
+	gs.failure().rethrow()
 
 	// sort
 	slices.SortFunc(ods, func(a, b orderedData[T]) int {
@@ -634,8 +738,8 @@ func (gs *genericStream[T]) Reduce(
 ) T {
 	gs.startTerminal()
 
-	results := make(chan T)
 	parallelCount := gs.parallelCount
+	results := make(chan T, parallelCount)
 	for range parallelCount {
 		go func() {
 			result := identity
@@ -647,9 +751,12 @@ func (gs *genericStream[T]) Reduce(
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	gs.failure().rethrow()
+
 	result := identity
-	for range parallelCount {
-		result = accumulator(result, <-results)
+	for _, partial := range partials {
+		result = accumulator(result, partial)
 	}
 	return result
 }
@@ -659,9 +766,8 @@ func (gs *genericStream[T]) ReduceToOptional(
 ) *Optional[T] {
 	gs.startTerminal()
 
-	results := make(chan *Optional[T])
-
 	parallelCount := gs.parallelCount
+	results := make(chan *Optional[T], parallelCount)
 	for range parallelCount {
 		go func() {
 			foundAny := false
@@ -684,10 +790,12 @@ func (gs *genericStream[T]) ReduceToOptional(
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	gs.failure().rethrow()
+
 	foundAny := false
 	var result T
-	for range parallelCount {
-		oResult := <-results
+	for _, oResult := range partials {
 		if !oResult.IsPresent() {
 			continue
 		}
@@ -708,9 +816,8 @@ func (gs *genericStream[T]) ReduceToOptional(
 func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 	gs.startTerminal()
 
-	results := make(chan *Optional[T])
-
 	parallelCount := gs.parallelCount
+	results := make(chan *Optional[T], parallelCount)
 	for range parallelCount {
 		go func() {
 			foundAny := false
@@ -733,10 +840,12 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	gs.failure().rethrow()
+
 	foundAny := false
 	var result T
-	for range parallelCount {
-		oResult := <-results
+	for _, oResult := range partials {
 		if !oResult.IsPresent() {
 			continue
 		}
@@ -761,9 +870,8 @@ func (gs *genericStream[T]) Min(less Less[T]) *Optional[T] {
 func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
 	gs.startTerminal()
 
-	results := make(chan *Optional[T])
-
 	parallelCount := gs.parallelCount
+	results := make(chan *Optional[T], parallelCount)
 	for range parallelCount {
 		go func() {
 			foundAny := false
@@ -786,10 +894,12 @@ func (gs *genericStream[T]) Max(less Less[T]) *Optional[T] {
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	gs.failure().rethrow()
+
 	foundAny := false
 	var result T
-	for range parallelCount {
-		oResult := <-results
+	for _, oResult := range partials {
 		if !oResult.IsPresent() {
 			continue
 		}
@@ -829,6 +939,7 @@ func (gs *genericStream[T]) Count() int {
 	for range parallelCount {
 		count += <-results
 	}
+	gs.failure().rethrow()
 
 	return count
 }
@@ -858,6 +969,7 @@ func (gs *genericStream[T]) AnyMatch(predicate function.Predicate[T]) bool {
 		})
 	}
 	wg.Wait()
+	gs.failure().rethrow()
 
 	return matched.Load() == 1
 }
@@ -887,6 +999,7 @@ func (gs *genericStream[T]) AllMatch(predicate function.Predicate[T]) bool {
 	}
 
 	wg.Wait()
+	gs.failure().rethrow()
 
 	return atomic.LoadInt64(&matched) == 1
 }
@@ -916,6 +1029,7 @@ func (gs *genericStream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 	}
 
 	wg.Wait()
+	gs.failure().rethrow()
 
 	return matched.Load() != 1
 }
@@ -953,6 +1067,7 @@ func (gs *genericStream[T]) FindFirst() *Optional[T] {
 		})
 	}
 	wg.Wait()
+	gs.failure().rethrow()
 
 	if found {
 		return OptionalOf(first.data)
@@ -986,10 +1101,23 @@ func (gs *genericStream[T]) FindAny() *Optional[T] {
 		})
 	}
 	wg.Wait()
+	gs.failure().rethrow()
 
 	close(results)
 	if atomic.LoadInt64(&found) == 1 {
 		return OptionalOf(<-results)
 	}
 	return OptionalEmpty[T]()
+}
+
+// receiveAll receives n values from c. Terminal operations collect every
+// partial result before combining them on the caller's goroutine, so that
+// a panic in the combining function cannot leave a terminal goroutine
+// blocked on its send.
+func receiveAll[R any](c <-chan R, n int) []R {
+	values := make([]R, 0, n)
+	for range n {
+		values = append(values, <-c)
+	}
+	return values
 }

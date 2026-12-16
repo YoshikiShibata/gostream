@@ -45,9 +45,23 @@ func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStrea
 	nextData := make(chan orderedData[T], parallelCount*2)
 
 	upstream := s.seq
+	fail := newPipelineFailure()
 	go func() {
+		// User callbacks of the sequential stages (and FileLines read
+		// errors) run here. A panic is recorded and ends the stream.
+		defer func() {
+			close(nextData)
+			// Absorb requests until downstream closes nextReq.
+			for range nextReq {
+			}
+		}()
+		defer fail.recoverPanic()
+
 		order := uint64(0)
 		upstream(func(v T) bool {
+			if fail.hasFailed() {
+				return false // a goroutine of the pipeline panicked
+			}
 			_, ok := <-nextReq
 			if !ok {
 				return false
@@ -56,10 +70,6 @@ func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStrea
 			order++
 			return true
 		})
-		close(nextData)
-		// Absorb requests until downstream closes nextReq.
-		for range nextReq {
-		}
 	}()
 
 	return &genericStream[T]{
@@ -68,6 +78,7 @@ func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStrea
 		gapless:       true,
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 

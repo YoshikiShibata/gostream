@@ -66,7 +66,11 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
    stream. `parallel_lifecycle_test.go` checks this with `assertNoLeak`. Add a case there for every new parallel op.
 7. A `genericStream` stage can be consumed only once: every op calls `markConsumed()` (terminal ops call
    `startTerminal()`), and a second use panics with `"stream has already been operated upon or closed"`.
-   Known gap: a panic inside a user callback running in a pipeline goroutine still crashes the process.
+8. **Panics in pipeline goroutines reach the caller.** Every goroutine that runs user code recovers into the
+   pipeline's shared `*pipelineFailure` (`fail`). After that, every producer acts as if upstream were exhausted
+   (`getPrevData`, `newSource`, and the custom stages check `fail.hasFailed()`), so the pipeline drains through the
+   normal close protocol. The terminal op calls `fail.rethrow()` on the caller's goroutine once its goroutines have
+   finished, and runs user combiners only after receiving every partial result. `parallel_panic_test.go` covers this.
 
 ## Working on this repo
 
