@@ -10,18 +10,11 @@ and clean design matter more than production hardening.
 - Go **1.27** (`go.mod`). The local toolchain may be newer (go1.28-devel). The code relies on:
   - **generic methods on concrete types** (Go 1.27), e.g. `func (s Stream[T]) Map[R any](...) Stream[R]`
   - `iter.Seq` / range-over-func for the sequential implementation
-- Dependencies: only `golang.org/x/text` (used by `usecase_test.go`). Use the stdlib (`slices`, `maps`, `cmp`)
-  rather than `golang.org/x/exp`. Ask before adding any dependency.
-- CI: `.github/workflows/test.yml` runs gofmt / `go vet` / `go mod tidy -diff` / staticcheck (pinned v0.8.2), then `go test -race ./...` on Go 1.27
-  with `GOMAXPROCS` 1 and 4, for pushes and PRs to `master`. Actions are pinned to commit SHAs.
+- Use the stdlib (`slices`, `maps`, `cmp`) rather than `golang.org/x/exp`. Ask before adding any dependency.
 
 ## Commands
 
 ```sh
-go build ./...
-go vet ./...
-gofmt -l .                                # list unformatted files
-go test -race ./...                       # what CI runs
 go test -race -run 'TestNoGoroutines' .   # invariant: no goroutines without Parallel()
 ./run_tests.bash                          # gofmt check + vet + go test -race for GOMAXPROCS 1..256
 GOTOOLCHAIN=go1.27.5 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...  # as in CI; needs Go 1.27, not go1.28-devel
@@ -33,17 +26,8 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
 
 ## Architecture
 
-| File | Role |
-|---|---|
-| `stream.go` | Exported `Stream[T]` struct `{impl streamImpl[T]; close *closeState}`, the unexported `streamImpl[T]` interface, and every method. Non-generic methods delegate with `s.with(s.impl.X(...))`. Generic methods (`Map`, `FlatMap`, `MapMulti`, `ReduceWith`, `Collect`) call `*Impl` helpers and pass `close: s.close` along. |
-| `seq_stream.go` | `seqStream[T]`, the **sequential** impl, built on an `iter.Seq[T]` with no goroutines or channels. `Parallel()` turns it into a parallel `genericStream`. `toGenericStream` / `asGenericStream` connect the two impls. |
-| `generic.go` | `genericStream[T]`, the **channel/goroutine** impl used after `Parallel()`. Stages pass `orderedData[T]{order, data}` and are wired with `prevReq/prevData` → `nextReq/nextData`. Each stage runs `parallelCount` workers; the first worker to find upstream exhausted closes `upstreamDone` to wake its siblings and counts down `closeCount` / `terminalCloseCount` before closing channels. `Close()` cancels a stage no op has consumed yet. |
-| `stream_func.go` | Helpers that type-switch on the two impls (`mapImpl`, `flatMapImpl`, `mapMultiImpl`, `reduceWithImpl`, `collectImpl`), factories (`Of`, `Empty`, `Range`, `RangeClosed`, `Iterate`, `IterateN`, `Generate`, `Concat`), and top-level functions that need a constraint (`Distinct`, `Sorted`, `Sum`, `Min`, `Max`, `CollectByCollector`). |
-| `files.go` | `FileLines`, a lazy and single-use `seqStream`. The file is closed on exhaustion, on short-circuit, or by `Close()`. Read errors panic with a wrapped error (like Java's `UncheckedIOException`). |
-| `collector.go`, `collectors.go` | `Collector[T, A, R]` and the `*Collector` constructors used with `CollectByCollector`. |
-| `optional.go`, `optional_func.go` | `Optional[T]` (returned as `*Optional[T]`). |
-| `builder.go`, `statistics.go`, `comparable.go`, `number.go`, `function.go` | Builder, `Int64SummaryStatistics` / `Float64SummaryStatistics` (with the shared Kahan `compensatedSum`), `Comparable`, the `Integer` / `Number` constraints, `Identity`. Comparators are plain `func(a, b T) int`, as in `slices.SortFunc`. |
-| `function/` | Java-like functional types: `Function`, `BiFunction`, `Predicate`, `Consumer`, `BiConsumer`, `Supplier`, `UnaryOperator`, `BinaryOperator`. |
+Two implementations behind the unexported `streamImpl[T]`: `seqStream` (`seq_stream.go`, `iter.Seq`, no goroutines)
+and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). `stream_func.go` type-switches on both.
 
 ## Invariants (do not break)
 
