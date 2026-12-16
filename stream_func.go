@@ -55,10 +55,11 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 	// requests until downstream closes nextReq, and then exit.
 	var (
 		lock      sync.Mutex
-		exhausted bool // upstream has no more elements
+		exhausted bool // upstream has no more elements, or the pipeline failed
 		inFlight  int  // requests passed upstream whose result is not sent yet
 		finished  bool // nextData and gs.nextReq are closed
 		live      = gs.parallelCount
+		fail      = gs.failure()
 	)
 
 	// finish closes nextData and stops upstream. It must be called with
@@ -72,39 +73,69 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 		close(gs.nextReq)
 	}
 
-	parallelCount := gs.parallelCount
-	for range parallelCount {
-		go func() {
-			for range nextReq {
-				lock.Lock()
-				if exhausted {
-					// nextData is (or will soon be) closed, which
-					// answers this request.
-					lock.Unlock()
-					continue
-				}
-				inFlight++
-				lock.Unlock()
-
-				gs.nextReq <- struct{}{}
-				od, ok := <-gs.nextData
-
-				if ok {
-					nextData <- orderedData[R]{
-						order: od.order,
-						data:  mapper(od.data),
-					}
-				}
-
+	// work serves requests until downstream closes nextReq, and then
+	// returns true. If mapper panics, the deferred function records the
+	// panic and treats upstream as exhausted; work returns false and the
+	// worker calls it again, so that it keeps absorbing requests.
+	work := func() (done bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				fail.record(r)
 				lock.Lock()
 				inFlight--
-				if !ok {
-					exhausted = true
-				}
-				if exhausted && inFlight == 0 {
+				exhausted = true
+				if inFlight == 0 {
 					finish()
 				}
 				lock.Unlock()
+			}
+		}()
+
+		for range nextReq {
+			lock.Lock()
+			if !exhausted && fail.hasFailed() {
+				// Another goroutine of the pipeline panicked.
+				exhausted = true
+				if inFlight == 0 {
+					finish()
+				}
+			}
+			if exhausted {
+				// nextData is (or will soon be) closed, which
+				// answers this request.
+				lock.Unlock()
+				continue
+			}
+			inFlight++
+			lock.Unlock()
+
+			gs.nextReq <- struct{}{}
+			od, ok := <-gs.nextData
+
+			if ok {
+				nextData <- orderedData[R]{
+					order: od.order,
+					data:  mapper(od.data),
+				}
+			}
+
+			lock.Lock()
+			inFlight--
+			if !ok {
+				exhausted = true
+			}
+			if exhausted && inFlight == 0 {
+				finish()
+			}
+			lock.Unlock()
+		}
+		return true
+	}
+
+	parallelCount := gs.parallelCount
+	for range parallelCount {
+		go func() {
+			for !work() {
 			}
 
 			// Downstream closed nextReq: it has finished, possibly early.
@@ -124,6 +155,7 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 		gapless:       gs.gapless,
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 
@@ -160,22 +192,29 @@ func mapMultiImpl[T, R any](
 
 	nextReq := make(chan struct{})
 	nextData := make(chan orderedData[R])
+	fail := gs.failure()
 
 	go func() {
 		var buffered []R
 		bufIdx := 0
 		order := uint64(0)
 
-		// Upstream exhausted: finish this stage and absorb further
-		// requests until downstream closes nextReq.
-		finish := func() {
+		// Whether upstream is exhausted, mapper panicked, or downstream
+		// closed nextReq early: finish this stage, stop upstream, and
+		// absorb further requests until downstream closes nextReq.
+		defer func() {
 			close(nextData)
 			close(gs.nextReq)
 			for range nextReq {
 			}
-		}
+		}()
+		defer fail.recoverPanic()
 
 		for range nextReq {
+			if fail.hasFailed() {
+				return
+			}
+
 			// If we still have buffered outputs from the previous input,
 			// emit one and wait for the next request.
 			if bufIdx < len(buffered) {
@@ -191,7 +230,6 @@ func mapMultiImpl[T, R any](
 				gs.nextReq <- struct{}{}
 				od, ok := <-gs.nextData
 				if !ok {
-					finish()
 					return
 				}
 				buffered = buffered[:0]
@@ -207,11 +245,6 @@ func mapMultiImpl[T, R any](
 				}
 			}
 		}
-
-		// Downstream finished early (nextReq was closed): tell upstream
-		// to stop as well.
-		close(nextData)
-		close(gs.nextReq)
 	}()
 
 	return &genericStream[R]{
@@ -219,6 +252,7 @@ func mapMultiImpl[T, R any](
 		gapless:       true, // orders are assigned as 0, 1, 2, ...
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 
@@ -268,33 +302,58 @@ func flatMapImpl[T, R any](
 
 	offset := uint64(0)
 	lastOrder := uint64(0)
+	fail := gs.failure()
 
 	go func() {
+		// Whether upstream is exhausted, a panic was recorded, or
+		// downstream closed nextReq early: stop the current inner stream,
+		// finish this stage, stop upstream, and absorb further requests
+		// until downstream closes nextReq.
+		defer func() {
+			if rgs != nil {
+				close(rgs.nextReq)
+			}
+			close(nextData)
+			close(gs.nextReq)
+			for range nextReq {
+			}
+		}()
+		defer fail.recoverPanic()
+
 		for range nextReq {
 			for {
+				if fail.hasFailed() {
+					return
+				}
 				if rgs == nil {
 					gs.nextReq <- struct{}{}
 					od, ok := <-gs.nextData
 					if !ok {
-						// Upstream exhausted: finish this stage and
-						// absorb further requests until downstream
-						// closes nextReq.
-						close(nextData)
-						close(gs.nextReq)
-						for range nextReq {
-						}
 						return
 					}
 
 					r := mapper(od.data)
-					rgs = asGenericStream(r.impl)
+					inner := asGenericStream(r.impl)
+					if _, isGen := r.impl.(*genericStream[R]); isGen {
+						// The mapper may return a parallel stream that
+						// has already been consumed (or returned
+						// before); this panics with consumedMessage.
+						inner.markConsumed()
+					}
+					rgs = inner
 				}
 
 				rgs.nextReq <- struct{}{}
 				r, ok := <-rgs.nextData
 				if !ok {
+					inner := rgs
 					close(rgs.nextReq)
 					rgs = nil
+					// A panic in the inner pipeline ends the inner
+					// stream early; report it as a panic of this one.
+					if fail.adopt(inner.fail) {
+						return
+					}
 					offset += lastOrder + 1
 				} else {
 					lastOrder = r.order
@@ -306,14 +365,6 @@ func flatMapImpl[T, R any](
 				}
 			}
 		}
-
-		// Downstream finished early (nextReq was closed): stop the
-		// current inner stream and tell upstream to stop as well.
-		if rgs != nil {
-			close(rgs.nextReq)
-		}
-		close(nextData)
-		close(gs.nextReq)
 	}()
 
 	// Always return non-parallel stream
@@ -321,6 +372,7 @@ func flatMapImpl[T, R any](
 		parallelCount: 1,
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 
@@ -359,29 +411,32 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 		prevData:      s.nextData,
 		nextReq:       make(chan struct{}),
 		nextData:      make(chan orderedData[T]),
+		fail:          s.failure(),
 	}
 
 	go func() {
+		defer gs.close()
+		// Hashing an interface value whose dynamic type is not
+		// comparable panics.
+		defer gs.recoverWorker()
+
 		seen := make(map[T]bool)
 
 		for range gs.nextReq {
 			od, ok := gs.getPrevData()
 			if !ok {
-				gs.close()
 				return
 			}
 
 			for seen[od.data] {
 				od, ok = gs.getPrevData()
 				if !ok {
-					gs.close()
 					return
 				}
 			}
 			gs.nextData <- od
 			seen[od.data] = true
 		}
-		gs.close()
 	}()
 
 	return stream.with(gs)
@@ -425,6 +480,7 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 		dataSlice = append(dataSlice, od.data)
 	}
 	close(prevReq)
+	s.failure().rethrow()
 
 	slices.SortFunc(dataSlice, cmp.Compare[T])
 	return stream.with(newSeqStream(dataSlice...))
@@ -451,34 +507,25 @@ func reduceWithImpl[T, U any](
 	s := impl.(*genericStream[T])
 	s.startTerminal()
 
-	prevReq := s.nextReq
-	prevData := s.nextData
-
-	results := make(chan U)
-
 	parallelCount := s.parallelCount
+	results := make(chan U, parallelCount)
 	for range parallelCount {
 		go func() {
 			result := identity
-			for {
-				prevReq <- struct{}{}
-				od, ok := <-prevData
-				if !ok {
-					break
-				}
-				result = accumulator(result, od.data)
-			}
+			s.terminalOp(func(t T) {
+				result = accumulator(result, t)
+			})
 			results <- result
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	s.failure().rethrow()
+
 	result := identity
-	for range parallelCount {
-		result = combiner(result, <-results)
+	for _, partial := range partials {
+		result = combiner(result, partial)
 	}
-
-	close(prevReq)
-
 	return result
 }
 
@@ -501,37 +548,44 @@ func collectImpl[T, R any](
 	}
 
 	s := impl.(*genericStream[T])
+	s.checkNotConsumed()
+
+	// Create the result containers on the caller's goroutine, where a
+	// panic in supplier can be recovered. The pipeline is then cancelled
+	// so that it does not keep running unconsumed.
+	parallelCount := s.parallelCount
+	containers := make([]R, parallelCount)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.Close()
+				panic(r)
+			}
+		}()
+		for i := range containers {
+			containers[i] = supplier()
+		}
+	}()
+
 	s.startTerminal()
 
-	prevReq := s.nextReq
-	prevData := s.nextData
-
-	results := make(chan R)
-
-	parallelCount := s.parallelCount
-	for range parallelCount {
+	results := make(chan R, parallelCount)
+	for _, result := range containers {
 		go func() {
-
-			result := supplier()
-			for {
-				prevReq <- struct{}{}
-				od, ok := <-prevData
-				if !ok {
-					break
-				}
-				accumulator(result, od.data)
-			}
+			s.terminalOp(func(t T) {
+				accumulator(result, t)
+			})
 			results <- result
 		}()
 	}
 
+	partials := receiveAll(results, parallelCount)
+	s.failure().rethrow()
+
 	result := supplier()
-	for range parallelCount {
-		combiner(result, <-results)
+	for _, partial := range partials {
+		combiner(result, partial)
 	}
-
-	close(prevReq)
-
 	return result
 }
 
@@ -678,6 +732,7 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		closeCount:    1,
 		nextReq:       make(chan struct{}),
 		nextData:      make(chan orderedData[T]),
+		fail:          newPipelineFailure(),
 	}
 
 	go func() {
@@ -706,6 +761,9 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 
 		for range gs.nextReq {
 			for {
+				if gs.fail.hasFailed() {
+					return // a downstream goroutine panicked
+				}
 				cur.nextReq <- struct{}{}
 				od, ok := <-cur.nextData
 				if ok {
@@ -716,7 +774,9 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 					gs.nextData <- orderedData[T]{order: od.order + offset, data: od.data}
 					break
 				}
-				if switchedToB {
+				// An input that panicked ends early; report its panic
+				// instead of continuing with b.
+				if gs.fail.adopt(cur.fail) || switchedToB {
 					return
 				}
 
@@ -750,6 +810,7 @@ func Sum[T Number](stream Stream[T]) T {
 
 	gs := stream.impl.(*genericStream[T])
 	gs.startTerminal()
+	defer gs.failure().rethrow()
 
 	if !gs.parallel {
 		var sum T

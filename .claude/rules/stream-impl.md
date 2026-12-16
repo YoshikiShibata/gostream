@@ -36,13 +36,19 @@ paths:
   `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
 - Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run
   exactly `parallelCount` goroutines that each call a `terminalOp*` helper (which calls `terminalClose()` once).
-- Workers loop on `getNextReq()` / `getPrevData()`, send `orderedData` on `nextData`, and call `gs.close()` on every
-  exit path. `close()` counts down `closeCount`, and the last worker closes `nextData` and `prevReq` and drains
-  `nextReq` (`discard`).
-- Terminal ops use `terminalOp` / `terminalOpOrderedData` / `terminalOpMatch` and `terminalClose()`.
+- Workers start with `defer gs.close()` and `defer gs.recoverWorker()`, then loop on `getNextReq()` /
+  `getPrevData()` and send `orderedData` on `nextData`. `close()` counts down `closeCount`, and the last worker
+  closes `nextData` and `prevReq` and drains `nextReq` (`discard`).
+- Terminal ops use `terminalOp` / `terminalOpOrderedData` / `terminalOpMatch` (they recover panics and call
+  `terminalClose()`), then call `gs.failure().rethrow()` after their goroutines finish. Receive every partial result
+  (`receiveAll`) before running a user combiner on the caller's goroutine.
 - Order-sensitive or short-circuit ops (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) set
   `newGS.parallelCount = 1; newGS.closeCount = 1`. If an op changes `parallelCount`, set `closeCount` to match.
-- Validate arguments before starting goroutines: a panic inside a worker crashes the program.
+- Validate arguments before starting goroutines, so the panic comes from the call itself.
+- Any goroutine that runs user code must recover into the pipeline's `fail` (`recoverWorker`, `fail.recoverPanic`),
+  and must check `fail.hasFailed()` before pulling from upstream. A custom stage copies `fail: gs.failure()`;
+  a stage that reads another pipeline (`Concat`, `FlatMap`'s inner stream) calls `fail.adopt(...)` when it ends.
+  Add a case to `parallel_panic_test.go` for every new op that takes a callback.
 - Custom stages (`mapImpl`, `mapMultiImpl`, `flatMapImpl`, `Concat`) must also stop upstream when downstream closes
   their `nextReq` early: close the upstream `nextReq` (and any inner stream's) on that exit path too.
 - Watch for goroutine leaks when the consumer stops early, sends on closed channels, double closes, and data races

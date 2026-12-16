@@ -199,8 +199,11 @@ Notes on parallel streams:
   `"stream has already been operated upon or closed"`.
 - `Close()` on a parallel stream that has not been consumed cancels the
   pipeline and stops its goroutines (and, for `FileLines`, closes the file).
-- A panic in a function passed to a parallel stream (mapper, predicate, ...)
-  is raised in a pipeline goroutine and terminates the program.
+- A panic in a function passed to a parallel stream (mapper, predicate,
+  accumulator, ...) stops the pipeline, and the terminal operation panics
+  again with the same value on the calling goroutine, so it can be
+  recovered as with a sequential stream. Only the first panic is kept, and
+  the stack trace shows the terminal operation, not the original call site.
 
 ### Sequential / IsParallel
 
