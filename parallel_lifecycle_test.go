@@ -66,14 +66,23 @@ func labeledStacks(t *testing.T, value string) string {
 // exactly the given order, one element per request. It makes encounter
 // order bugs reproducible without depending on goroutine scheduling.
 func fakeStream(ods ...orderedData[int]) Stream[int] {
+	chunks := make([][]orderedData[int], len(ods))
+	for i, od := range ods {
+		chunks[i] = []orderedData[int]{od}
+	}
+	return fakeChunkStream(chunks...)
+}
+
+// fakeChunkStream is fakeStream for chunks, one chunk per request.
+func fakeChunkStream(chunks ...[]orderedData[int]) Stream[int] {
 	nextReq := make(chan int, 1)
 	nextData := make(chan []orderedData[int], 2)
 	go func() {
-		for _, od := range ods {
+		for _, c := range chunks {
 			if _, ok := <-nextReq; !ok {
 				break
 			}
-			nextData <- []orderedData[int]{od}
+			nextData <- c
 		}
 		close(nextData)
 		for range nextReq {

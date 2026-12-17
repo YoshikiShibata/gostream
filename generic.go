@@ -36,6 +36,12 @@ type orderedData[T any] struct {
 // or by closing the data channel when there are no more elements. The
 // elements of a chunk are in encounter order. A chunk belongs to its
 // receiver, which may modify it.
+//
+// The orders of two chunks never interleave: every element of one chunk
+// comes before every element of the other. The source assigns consecutive
+// orders to each chunk, and the stages only drop elements from a chunk, cut
+// it, or shift all of its orders past those of earlier chunks (Concat,
+// FlatMap); MapMulti numbers its output afresh. orderedValues relies on it.
 type genericStream[T any] struct {
 	lock sync.Mutex
 
@@ -463,6 +469,20 @@ func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T])
 // terminalLoop requests chunks of at most maxSize elements and calls match
 // for each element until it returns false, which stops the whole pipeline.
 func (gs *genericStream[T]) terminalLoop(maxSize int, match func(od orderedData[T]) bool) {
+	gs.terminalChunkLoop(maxSize, func(c []orderedData[T]) bool {
+		for _, od := range c {
+			if !match(od) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// terminalChunkLoop requests chunks of at most maxSize elements and calls f
+// for each chunk until it returns false, which stops the whole pipeline. f
+// owns the chunk and may keep it.
+func (gs *genericStream[T]) terminalChunkLoop(maxSize int, f func(c []orderedData[T]) bool) {
 	defer gs.terminalClose()
 	defer gs.failure().recoverPanic()
 
@@ -473,16 +493,9 @@ func (gs *genericStream[T]) terminalLoop(maxSize int, match func(od orderedData[
 		if !ok {
 			return
 		}
-		done := false
-		size.observe(len(c), timed(func() {
-			for _, od := range c {
-				if !match(od) {
-					done = true
-					return
-				}
-			}
-		}))
-		if done {
+		more := true
+		size.observe(len(c), timed(func() { more = f(c) }))
+		if !more {
 			gs.failure().stop()
 			return
 		}
@@ -818,52 +831,80 @@ func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImp
 }
 
 func (gs *genericStream[T]) ToSlice() []T {
-	ods := gs.orderedElements()
-	result := make([]T, len(ods))
-	for i, od := range ods {
-		result[i] = od.data
-	}
-	return result
+	return gs.orderedValues()
 }
 
-// orderedElements runs the pipeline to the end and returns its elements
-// sorted by encounter order. Elements of a parallel pipeline arrive in any
-// order, so they are put back in encounter order. ToSlice and the reductions
-// use it; with it the reductions need, as in Java, only an associative
-// function, not a commutative one.
-func (gs *genericStream[T]) orderedElements() []orderedData[T] {
+// orderedValues runs the pipeline to the end and returns its elements in
+// encounter order. Chunks of a parallel pipeline arrive in any order, so
+// they are put back in encounter order. ToSlice and the reductions use it;
+// with it the reductions need, as in Java, only an associative function,
+// not a commutative one.
+//
+// Since the orders of two chunks never interleave (see genericStream), it
+// sorts the chunks by their first order instead of sorting every element.
+// If chunks do interleave after all, it sorts every element.
+func (gs *genericStream[T]) orderedValues() []T {
 	gs.startTerminal()
 
 	parallelCount := gs.parallelCount
-	results := make(chan []orderedData[T], parallelCount)
+	results := make(chan [][]orderedData[T], parallelCount)
 	for range parallelCount {
 		go func() {
-			var ods []orderedData[T]
-			gs.terminalOpOrderedData(func(od orderedData[T]) {
-				ods = append(ods, od)
+			var chunks [][]orderedData[T]
+			gs.terminalChunkLoop(maxChunkSize, func(c []orderedData[T]) bool {
+				chunks = append(chunks, c)
+				return true
 			})
-			results <- ods
+			results <- chunks
 		}()
 	}
 
 	partials := receiveAll(results, parallelCount)
 	gs.failure().rethrow()
 
-	ods := slices.Concat(partials...)
+	chunks := slices.Concat(partials...)
+	slices.SortFunc(chunks, func(a, b []orderedData[T]) int {
+		return cmp.Compare(a[0].order, b[0].order)
+	})
+	for i := 1; i < len(chunks); i++ {
+		if chunks[i][0].order <= chunks[i-1][len(chunks[i-1])-1].order {
+			return sortedValues(slices.Concat(chunks...))
+		}
+	}
+
+	total := 0
+	for _, c := range chunks {
+		total += len(c)
+	}
+	values := make([]T, 0, total)
+	for _, c := range chunks {
+		for _, od := range c {
+			values = append(values, od.data)
+		}
+	}
+	return values
+}
+
+// sortedValues returns the elements of ods sorted by encounter order.
+func sortedValues[T any](ods []orderedData[T]) []T {
 	slices.SortFunc(ods, func(a, b orderedData[T]) int {
 		return cmp.Compare(a.order, b.order)
 	})
-	return ods
+	values := make([]T, len(ods))
+	for i, od := range ods {
+		values[i] = od.data
+	}
+	return values
 }
 
 func (gs *genericStream[T]) Reduce(
 	identity T,
 	accumulator function.BinaryOperator[T],
 ) T {
-	partials := foldChunks(gs.orderedElements(), gs.parallelCount, func(chunk []orderedData[T]) T {
+	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
 		result := identity
-		for _, od := range chunk {
-			result = accumulator(result, od.data)
+		for _, v := range chunk {
+			result = accumulator(result, v)
 		}
 		return result
 	})
@@ -880,10 +921,10 @@ func (gs *genericStream[T]) Reduce(
 func (gs *genericStream[T]) ReduceToOptional(
 	accumulator function.BinaryOperator[T],
 ) *Optional[T] {
-	partials := foldChunks(gs.orderedElements(), gs.parallelCount, func(chunk []orderedData[T]) T {
-		result := chunk[0].data
-		for _, od := range chunk[1:] {
-			result = accumulator(result, od.data)
+	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
+		result := chunk[0]
+		for _, v := range chunk[1:] {
+			result = accumulator(result, v)
 		}
 		return result
 	})

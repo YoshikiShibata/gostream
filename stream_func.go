@@ -411,10 +411,10 @@ func reduceWithImpl[T, U any](
 	}
 
 	s := impl.(*genericStream[T])
-	partials := foldChunks(s.orderedElements(), s.parallelCount, func(chunk []orderedData[T]) U {
+	partials := foldChunks(s.orderedValues(), s.parallelCount, func(chunk []T) U {
 		result := identity
-		for _, od := range chunk {
-			result = accumulator(result, od.data)
+		for _, v := range chunk {
+			result = accumulator(result, v)
 		}
 		return result
 	})
@@ -447,10 +447,10 @@ func collectImpl[T, R any](
 	}
 
 	s := impl.(*genericStream[T])
-	containers := foldChunks(s.orderedElements(), s.parallelCount, func(chunk []orderedData[T]) R {
+	containers := foldChunks(s.orderedValues(), s.parallelCount, func(chunk []T) R {
 		container := supplier()
-		for _, od := range chunk {
-			accumulator(container, od.data)
+		for _, v := range chunk {
+			accumulator(container, v)
 		}
 		return container
 	})

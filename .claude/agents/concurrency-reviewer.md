@@ -12,7 +12,8 @@ files. You report findings.
   goroutines. `genericStream` (generic.go) is a pipeline of stages connected by channels:
   `prevReq` → `nextReq/nextData`. Elements travel in chunks: a request (`chan int`) carries the number of elements
   wanted, and is answered by exactly one non-empty `[]orderedData[T]{order, data}` chunk (in encounter order) or by
-  closing the data channel. A received chunk belongs to the receiver. `chunkSizer` adapts request sizes to the time
+  closing the data channel. A received chunk belongs to the receiver. The orders of two chunks never interleave;
+  `orderedValues` sorts whole chunks by their first order (with a full-sort fallback). `chunkSizer` adapts request sizes to the time
   spent in user callbacks.
 - A standard stage (built with `newGenericStream` / `newStage`) runs `parallelCount` workers in `serve` (usually via
   `transform`). Workers receive requests with a plain `range` over `nextReq` and count requests in flight under
