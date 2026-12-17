@@ -25,8 +25,8 @@ Work through these steps in order. Skip a step only when it clearly doesn't appl
    doc comment. Keep the close state (`s.with(...)` or `close: s.close`).
 2. `seq_stream.go`: `iter.Seq` implementation with no goroutines. Capture `upstream := s.seq` and pass on `yield`
    results.
-3. `generic.go`: channel implementation following the existing op pattern (`markConsumed` → `newGenericStream` →
-   workers → `close()` on every exit path). For generic helpers, both branches go in the `opImpl` type switch.
+3. `generic.go`: channel implementation following the existing op pattern (`markConsumed` → `newGenericStream` /
+   `newStage` → workers via `transform` or `serve`, which handle chunks and the close protocol). For generic helpers, both branches go in the `opImpl` type switch.
 4. Factories: return `Stream[T]{impl: &seqStream[T]{...}}` so the stream starts sequential.
 
 ## 3. Test (see `.claude/rules/testing.md`; you can delegate to the `stream-test-writer` agent)

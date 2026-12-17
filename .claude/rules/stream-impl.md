@@ -35,25 +35,32 @@ paths:
 - Validate arguments before `gs.markConsumed()`: `Close()` does nothing on a consumed stage, so a panic after it leaks
   the pipeline.
 - Each intermediate op then calls `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
-  (`for range newGS.parallelCount { go newGS.op(...) }`). An op that may return the receiver itself (e.g.
+  (`for range newGS.parallelCount { go transform(newGS, gs.nextData, f) }`). An op that may return the receiver itself (e.g.
   `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
 - Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run
   exactly `parallelCount` goroutines that each call a `terminalOp*` helper (which calls `terminalClose()` once).
-- Workers start with `defer gs.close()` and `defer gs.recoverWorker()`, then loop on `getNextReq()` /
-  `getPrevData()` and send `orderedData` on `nextData`. `close()` counts down `closeCount`, and the last worker
-  closes `nextData` and `prevReq` and drains `nextReq` (`discard`).
+- Elements travel in chunks: a request on `nextReq` (`chan int`) carries the number of elements wanted (>= 1) and
+  is answered by exactly one non-empty `[]orderedData[T]` on `nextData` (any size, in encounter order), or by
+  closing `nextData`. A received chunk belongs to the receiver, which may modify it.
+- Workers run `gs.serve(handle)`, usually through `transform(newGS, gs.nextData, f)`, which pulls chunks with
+  `pull(...)` and sizes them with a `chunkSizer` (time spent in user callbacks). Ask upstream for no more than
+  downstream asked for. `handle` sends one chunk or returns false (stage exhausted). The worker that leaves no
+  request in flight after exhaustion calls `finish()`, which closes `nextData` and `prevReq`; idle workers absorb
+  requests until downstream closes `nextReq`. Wait for requests with a plain receive, not a `select`: it makes
+  every hand-off much slower.
 - Terminal ops use `terminalOp` / `terminalOpOrderedData` / `terminalOpMatch` (they recover panics and call
   `terminalClose()`), then call `gs.failure().rethrow()` after their goroutines finish. Receive every partial result
   (`receiveAll`) before running a user combiner on the caller's goroutine.
 - Order-sensitive or short-circuit ops (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) set
-  `newGS.parallelCount = 1; newGS.closeCount = 1`. If an op changes `parallelCount`, set `closeCount` to match.
+  `newGS.parallelCount = 1; newGS.closeCount = 1`. If an op changes `parallelCount`, set `closeCount` (workers not
+  yet exited) to match.
 - Validate arguments before starting goroutines, so the panic comes from the call itself.
-- Any goroutine that runs user code must recover into the pipeline's `fail` (`recoverWorker`, `fail.recoverPanic`),
+- Any goroutine that runs user code must recover into the pipeline's `fail` (`serve`, `fail.recoverPanic`),
   and must check `fail.shouldStop()` before every pull from upstream. A custom stage copies `fail: gs.failure()`;
   a stage that reads another pipeline (`Concat`, `FlatMap`'s inner stream) sets that
   pipeline's `fail.parent`, so that stopping reaches it, and calls `fail.adopt(...)` when it ends.
   Add a case to `parallel_panic_test.go` for every new op that takes a callback.
-- Custom stages (`mapImpl`, `mapMultiImpl`, `flatMapImpl`, `Concat`) must also stop upstream when downstream closes
+- Custom stages (`mapMultiImpl`, `flatMapImpl`, `Concat`) must also stop upstream when downstream closes
   their `nextReq` early: close the upstream `nextReq` (and any inner stream's) on that exit path too.
 - Watch for goroutine leaks when the consumer stops early, sends on closed channels, double closes, and data races
   on shared counters. Run `go test -race` with several `GOMAXPROCS` values, and ask the `concurrency-reviewer` agent
