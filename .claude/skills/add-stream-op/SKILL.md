@@ -34,6 +34,8 @@ Work through these steps in order. Skip a step only when it clearly doesn't appl
   element, short-circuit, chaining.
 - Add a case to `TestNoGoroutines_Sequential` in `nogoroutine_test.go`.
 - If the op derives a stream, add an OnClose propagation check.
+- For the parallel path, add an `assertNoLeak` case to `parallel_lifecycle_test.go` (full consumption, short-circuit,
+  `Close()` without consuming), and, if the op takes a callback, a panic case to `parallel_panic_test.go`.
 - Optionally add a benchmark to `benchmark_test.go` (serial and parallel).
 
 ## 4. Document

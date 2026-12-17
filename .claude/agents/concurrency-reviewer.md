@@ -11,11 +11,14 @@ files. You report findings.
 - `Stream[T]` wraps a `streamImpl[T]`. `seqStream` (seq_stream.go) is built on `iter.Seq` and must never start
   goroutines. `genericStream` (generic.go) is a pipeline of stages connected by channels:
   `prevReq/prevData` → `nextReq/nextData`, carrying `orderedData[T]{order, data}`.
-- Each stage runs `parallelCount` worker goroutines. `close()` counts down `closeCount`, and the last worker closes
-  `nextData` and `prevReq` and drains `nextReq` via `discard`. Terminal ops use `terminalOp*` and
-  `terminalClose()` (counting down `terminalCloseCount`, then closing `nextReq`). Each stage's `upstreamDone` (closed by the
-  first worker that sees upstream exhausted) wakes sibling workers that a single-requester downstream stage
-  (`Limit`, `Sequential`, `Distinct`, `Concat`) would never send a request to.
+- A standard stage (built with `newGenericStream`) runs `parallelCount` worker goroutines. `close()` counts down
+  `closeCount`, and the last worker closes `nextData` and `prevReq` and drains `nextReq` via `discard`. Terminal ops
+  use `terminalOp*` and `terminalClose()` (counting down `terminalCloseCount`, then closing `nextReq`). A standard
+  stage's `upstreamDone` (closed by the first worker that sees upstream exhausted) wakes sibling workers that a
+  single-requester downstream stage (`Limit`, `Sequential`, `Distinct`, `Concat`) would never send a request to.
+- Custom stages (`mapImpl`, `mapMultiImpl`, `flatMapImpl`, `Concat`, and the source in `newSource`) have no
+  `upstreamDone` and run their own close protocol. In `mapImpl`, the worker that brings the in-flight count to zero
+  closes `nextData`, and idle workers keep absorbing requests until downstream closes `nextReq`.
 - Short-circuit / order-sensitive stages (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) use `parallelCount = 1` and
   see arrival order. `ToSlice` / `FindFirst` use `orderedData.order`.
 - Ops call `markConsumed()` (terminal ops `startTerminal()`, which sets `terminalCloseCount = parallelCount`).
@@ -30,10 +33,9 @@ files. You report findings.
    `parallelCount*2`) against the number of in-flight requests.
 3. **Channel misuse**: send on a closed channel, closing twice, closing from a non-owner, closeCount /
    terminalCloseCount mismatched with the actual number of workers.
-4. **Races**: shared state touched without `gs.lock` or atomics, captured loop variables, mutating a slice from
-   several workers.
-5. **Ordering**: ops that promise encounter order (`ToSlice`, `FindFirst`, `Sorted`, `Limit`) must reorder by
-   `orderedData.order` or run with a single worker.
+4. **Races**: shared state touched without `gs.lock` or atomics, mutating a slice from several workers.
+5. **Ordering**: `ToSlice` and `FindFirst` must respect `orderedData.order`. `Limit`, `Skip`, `TakeWhile` and
+   `DropWhile` must run with a single worker; they see arrival order by design, so that alone is not a finding.
 6. **Invariant**: no goroutine is created on a purely sequential path (`asGenericStream` / `toGenericStream` reached
    without `Parallel()` is a bug).
 7. Close-state: `Stream[T]` methods keep `close` (`s.with` / `close: s.close`).

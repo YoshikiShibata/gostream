@@ -1,6 +1,6 @@
 ---
 name: test-matrix
-description: Run gostream's full verification - gofmt check, go vet, race-enabled tests, and the GOMAXPROCS matrix that run_tests.bash uses - and report results. Use after any code change, before drafting a PR, or when hunting flaky concurrency failures.
+description: Run gostream's full verification - gofmt check, go vet, staticcheck, race-enabled tests, and the GOMAXPROCS matrix that run_tests.bash uses - and report results. Use after any code change, before drafting a PR, or when hunting flaky concurrency failures.
 ---
 
 # Verification matrix
@@ -12,11 +12,15 @@ Run from the repo root. Like `run_tests.bash`, this only reports formatting; it 
    gofmt -l .
    go vet ./...
    go build ./...
+   GOTOOLCHAIN=go1.27.5 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
    ```
+   CI enforces staticcheck, but `run_tests.bash` doesn't run it. The first run downloads the module and toolchain; if
+   that fails (e.g. offline), report the step as not run.
+
    If `gofmt -l` lists files, show them. Run `gofmt -w` on them only if the user asked for fixes or you are already
    editing those files.
 
-2. Default race run (what CI runs):
+2. Default race run (CI runs the same command with `GOMAXPROCS=1` and `GOMAXPROCS=4`):
    ```sh
    go test -race -count=1 ./...
    ```

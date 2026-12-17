@@ -27,8 +27,9 @@ paths:
 ## seqStream patterns
 - Capture `upstream := s.seq` and return a new `&seqStream[T]{seq: func(yield func(T) bool) { ... }}`.
 - Short-circuit by returning `false` from the upstream callback. Always pass on `yield`'s `false` result.
-- Keep pipelines lazy: no work before the terminal op calls `seq`. Single-use sources (e.g. `FileLines`) use a
-  `consumed` flag.
+- Keep pipelines lazy: no work before the terminal op calls `seq`. Single-use sources (e.g. `FileLines`) guard
+  `started` / `closed` flags with a mutex, because after `Parallel()` the iteration and `Close()` can run on
+  different goroutines.
 
 ## genericStream patterns
 - Each intermediate op starts with `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
