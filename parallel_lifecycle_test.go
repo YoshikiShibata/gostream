@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -583,5 +584,112 @@ func TestParallel_NegativeArgumentDoesNotLeak(t *testing.T) {
 				s.Close()
 			})
 		})
+	}
+}
+
+// assertReturns fails the test if f does not return in time.
+func assertReturns(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the terminal operation did not return")
+	}
+}
+
+// Once a terminal operation knows its result, it must stop workers that are
+// still searching for an element that may never come.
+func TestParallel_ShortCircuitStopsSearchingWorkers(t *testing.T) {
+	naturals := func() Stream[int] { return Iterate(0, func(v int) int { return v + 1 }) }
+	is5 := func(v int) bool { return v == 5 }
+	want5 := func(t *testing.T, o *Optional[int]) {
+		t.Helper()
+		if !o.IsPresent() || o.Get() != 5 {
+			t.Errorf("got %v, want 5", o)
+		}
+	}
+	wantBool := func(t *testing.T, got, want bool) {
+		t.Helper()
+		if got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	}
+
+	tests := map[string]func(t *testing.T){
+		"FindAny": func(t *testing.T) { want5(t, naturals().Parallel().Filter(is5).FindAny()) },
+		"AnyMatch": func(t *testing.T) {
+			wantBool(t, naturals().Parallel().Filter(is5).AnyMatch(is5), true)
+		},
+		"AllMatch": func(t *testing.T) {
+			wantBool(t, naturals().Parallel().Filter(is5).AllMatch(func(int) bool { return false }), false)
+		},
+		"NoneMatch": func(t *testing.T) {
+			wantBool(t, naturals().Parallel().Filter(is5).NoneMatch(is5), false)
+		},
+		"through Map": func(t *testing.T) {
+			want5(t, naturals().Parallel().Filter(is5).Map(identity).FindAny())
+		},
+		"through MapMulti": func(t *testing.T) {
+			want5(t, naturals().Parallel().MapMulti(func(v int, yield func(int)) {
+				if is5(v) {
+					yield(v)
+				}
+			}).Parallel().FindAny())
+		},
+		"through Distinct": func(t *testing.T) {
+			want5(t, Distinct(naturals().Parallel().Filter(is5)).Parallel().FindAny())
+		},
+		"through Sequential": func(t *testing.T) {
+			want5(t, naturals().Parallel().Filter(is5).Sequential().Parallel().FindAny())
+		},
+		"Concat input": func(t *testing.T) {
+			want5(t, Concat(naturals().Parallel().Filter(is5), Of(1)).Parallel().FindAny())
+		},
+		"nested Concat input": func(t *testing.T) {
+			inner := Concat(naturals().Parallel().Filter(is5), Of(1))
+			want5(t, Concat(inner, Of(2)).Parallel().FindAny())
+		},
+		"FlatMap inner stream": func(t *testing.T) {
+			want5(t, Of(1, 2).Parallel().FlatMap(func(int) Stream[int] {
+				return naturals().Parallel().Filter(is5)
+			}).Parallel().FindAny())
+		},
+		// The source itself is searching, so only one element may be requested.
+		"FindFirst, filter before Parallel": func(t *testing.T) {
+			want5(t, naturals().Filter(is5).Parallel().FindFirst())
+		},
+		"FindAny, filter before Parallel": func(t *testing.T) {
+			want5(t, naturals().Filter(is5).Parallel().Map(identity).FindAny())
+		},
+	}
+	for name, f := range tests {
+		t.Run(name, func(t *testing.T) {
+			assertNoLeak(t, func() { assertReturns(t, func() { f(t) }) })
+		})
+	}
+}
+
+// Callbacks must not run after a short-circuiting operation has returned:
+// the caller may read what they wrote.
+func TestParallel_NoCallbackAfterShortCircuit(t *testing.T) {
+	for range 200 {
+		var returned, late atomic.Bool
+		Iterate(0, func(v int) int { return v + 1 }).Parallel().
+			Filter(func(v int) bool {
+				if returned.Load() {
+					late.Store(true)
+				}
+				return v == 5
+			}).FindAny()
+		returned.Store(true)
+		runtime.Gosched()
+		if late.Load() {
+			t.Fatal("the predicate ran after FindAny returned")
+		}
 	}
 }

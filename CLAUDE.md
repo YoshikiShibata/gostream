@@ -52,9 +52,12 @@ and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). 
    `startTerminal()`), and a second use panics with `"stream has already been operated upon or closed"`.
 8. **Panics in pipeline goroutines reach the caller.** Every goroutine that runs user code recovers into the
    pipeline's shared `*pipelineFailure` (`fail`). After that, every producer acts as if upstream were exhausted
-   (`getPrevData`, `newSource`, and the custom stages check `fail.hasFailed()`), so the pipeline drains through the
+   (`getPrevData`, `newSource`, and the custom stages check `fail.shouldStop()`), so the pipeline drains through the
    normal close protocol. The terminal op calls `fail.rethrow()` on the caller's goroutine once its goroutines have
    finished, and runs user combiners only after receiving every partial result. `parallel_panic_test.go` covers this.
+   A short-circuiting terminal op that knows its result calls `fail.stop()`, which ends the pipeline in the same way.
+   It still waits for the goroutines of the stages after `Parallel()`, so none of their callbacks runs after it
+   returns. The sequential stages before `Parallel()` run on the source goroutine, which it does not wait for.
 
 ## Working on this repo
 
