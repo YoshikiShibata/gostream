@@ -34,7 +34,8 @@ files. You report findings.
 3. **Channel misuse**: send on a closed channel, closing twice, closing from a non-owner, closeCount /
    terminalCloseCount mismatched with the actual number of workers.
 4. **Races**: shared state touched without `gs.lock` or atomics, mutating a slice from several workers.
-5. **Ordering**: `ToSlice` and `FindFirst` must respect `orderedData.order`. `Limit`, `Skip`, `TakeWhile` and
+5. **Ordering**: `ToSlice`, `FindFirst`, `Min` / `Max` and the reductions (`Reduce*`, `Collect`) must respect
+   `orderedData.order`. `Limit`, `Skip`, `TakeWhile` and
    `DropWhile` must run with a single worker; they see arrival order by design, so that alone is not a finding.
 6. **Invariant**: no goroutine is created on a purely sequential path (`asGenericStream` / `toGenericStream` reached
    without `Parallel()` is a bug).

@@ -3,6 +3,7 @@
 package gostream
 
 import (
+	"cmp"
 	"fmt"
 	"runtime"
 	"slices"
@@ -722,82 +723,89 @@ func (gs *genericStream[T]) dropWhile(predicate function.Predicate[T]) {
 }
 
 func (gs *genericStream[T]) ToSlice() []T {
-	gs.startTerminal()
-
-	results := make(chan []orderedData[T])
-
-	// collect in parallel
-	parallelCount := gs.parallelCount
-	for range parallelCount {
-		go func() {
-			var ods []orderedData[T]
-
-			gs.terminalOpOrderedData(func(od orderedData[T]) {
-				ods = append(ods, od)
-			})
-
-			results <- ods
-		}()
-	}
-
-	// combine all results
-	var ods []orderedData[T]
-	for range parallelCount {
-		result := <-results
-		ods = append(ods, result...)
-	}
-	gs.failure().rethrow()
-
-	// sort
-	slices.SortFunc(ods, func(a, b orderedData[T]) int {
-		if a.order == b.order {
-			return 0
-		}
-		if a.order < b.order {
-			return -1
-		}
-		return 1
-	})
-
-	// copy sorted result to []T
+	ods := gs.orderedElements()
 	result := make([]T, len(ods))
-	for i := 0; i < len(ods); i++ {
-		result[i] = ods[i].data
+	for i, od := range ods {
+		result[i] = od.data
 	}
-
 	return result
 }
 
-func (gs *genericStream[T]) Reduce(
-	identity T,
-	accumulator function.BinaryOperator[T],
-) T {
+// orderedElements runs the pipeline to the end and returns its elements
+// sorted by encounter order. Elements of a parallel pipeline arrive in any
+// order, so they are put back in encounter order. ToSlice and the reductions
+// use it; with it the reductions need, as in Java, only an associative
+// function, not a commutative one.
+func (gs *genericStream[T]) orderedElements() []orderedData[T] {
 	gs.startTerminal()
 
 	parallelCount := gs.parallelCount
-	results := make(chan T, parallelCount)
+	results := make(chan []orderedData[T], parallelCount)
 	for range parallelCount {
 		go func() {
-			result := identity
-
-			gs.terminalOp(func(t T) {
-				result = accumulator(result, t)
+			var ods []orderedData[T]
+			gs.terminalOpOrderedData(func(od orderedData[T]) {
+				ods = append(ods, od)
 			})
-			results <- result
+			results <- ods
 		}()
 	}
 
 	partials := receiveAll(results, parallelCount)
 	gs.failure().rethrow()
 
-	result := identity
-	for _, partial := range partials {
+	ods := slices.Concat(partials...)
+	slices.SortFunc(ods, func(a, b orderedData[T]) int {
+		return cmp.Compare(a.order, b.order)
+	})
+	return ods
+}
+
+func (gs *genericStream[T]) Reduce(
+	identity T,
+	accumulator function.BinaryOperator[T],
+) T {
+	partials := foldChunks(gs.orderedElements(), gs.parallelCount, func(chunk []orderedData[T]) T {
+		result := identity
+		for _, od := range chunk {
+			result = accumulator(result, od.data)
+		}
+		return result
+	})
+	if len(partials) == 0 {
+		return identity
+	}
+	result := partials[0]
+	for _, partial := range partials[1:] {
 		result = accumulator(result, partial)
 	}
 	return result
 }
 
 func (gs *genericStream[T]) ReduceToOptional(
+	accumulator function.BinaryOperator[T],
+) *Optional[T] {
+	partials := foldChunks(gs.orderedElements(), gs.parallelCount, func(chunk []orderedData[T]) T {
+		result := chunk[0].data
+		for _, od := range chunk[1:] {
+			result = accumulator(result, od.data)
+		}
+		return result
+	})
+	if len(partials) == 0 {
+		return OptionalEmpty[T]()
+	}
+	result := partials[0]
+	for _, partial := range partials[1:] {
+		result = accumulator(result, partial)
+	}
+	return OptionalOf(result)
+}
+
+// reduceUnordered is ReduceToOptional for an accumulator that is also
+// commutative. It combines the elements in any order, so it does not need to
+// hold them in memory.
+func (gs *genericStream[T]) reduceUnordered(
 	accumulator function.BinaryOperator[T],
 ) *Optional[T] {
 	gs.startTerminal()
@@ -849,110 +857,76 @@ func (gs *genericStream[T]) ReduceToOptional(
 	return OptionalEmpty[T]()
 }
 
+// foldChunks splits values into at most n contiguous chunks, none of them
+// empty, and calls fold on each chunk in its own goroutine. It returns the
+// results in encounter order. A panic in fold is re-raised on the caller's
+// goroutine after every goroutine has finished.
+func foldChunks[E, A any](values []E, n int, fold func(chunk []E) A) []A {
+	k := min(n, len(values))
+	results := make([]A, k)
+	fail := newPipelineFailure()
+	var wg sync.WaitGroup
+	for i := range k {
+		chunk := values[i*len(values)/k : (i+1)*len(values)/k]
+		wg.Go(func() {
+			defer fail.recoverPanic()
+			results[i] = fold(chunk)
+		})
+	}
+	wg.Wait()
+	fail.rethrow()
+	return results
+}
+
 func (gs *genericStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
-	gs.startTerminal()
-
-	parallelCount := gs.parallelCount
-	results := make(chan *Optional[T], parallelCount)
-	for range parallelCount {
-		go func() {
-			foundAny := false
-			var result T
-
-			gs.terminalOp(func(t T) {
-				if !foundAny {
-					foundAny = true
-					result = t
-				} else if cmp(t, result) < 0 {
-					result = t
-				}
-			})
-
-			if foundAny {
-				results <- OptionalOf(result)
-			} else {
-				results <- OptionalEmpty[T]()
-			}
-		}()
-	}
-
-	partials := receiveAll(results, parallelCount)
-	gs.failure().rethrow()
-
-	foundAny := false
-	var result T
-	for _, oResult := range partials {
-		if !oResult.IsPresent() {
-			continue
-		}
-
-		if !foundAny {
-			foundAny = true
-			result = oResult.Get()
-			continue
-		}
-
-		if cmp(oResult.Get(), result) < 0 {
-			result = oResult.Get()
-		}
-	}
-
-	if foundAny {
-		return OptionalOf(result)
-	}
-	return OptionalEmpty[T]()
+	// Of equal elements, keep the first in encounter order, as a
+	// sequential stream does.
+	return gs.best(func(a, b orderedData[T]) bool {
+		c := cmp(a.data, b.data)
+		return c < 0 || c == 0 && a.order < b.order
+	})
 }
 
 func (gs *genericStream[T]) Max(cmp func(a, b T) int) *Optional[T] {
+	return gs.best(func(a, b orderedData[T]) bool {
+		c := cmp(a.data, b.data)
+		return c > 0 || c == 0 && a.order < b.order
+	})
+}
+
+// best returns the element that is better than every other one, if any.
+func (gs *genericStream[T]) best(better func(a, b orderedData[T]) bool) *Optional[T] {
 	gs.startTerminal()
 
+	type partial struct {
+		found bool
+		best  orderedData[T]
+	}
 	parallelCount := gs.parallelCount
-	results := make(chan *Optional[T], parallelCount)
+	results := make(chan partial, parallelCount)
 	for range parallelCount {
 		go func() {
-			foundAny := false
-			var result T
-
-			gs.terminalOp(func(t T) {
-				if !foundAny {
-					foundAny = true
-					result = t
-				} else if cmp(t, result) > 0 {
-					result = t
+			var p partial
+			gs.terminalOpOrderedData(func(od orderedData[T]) {
+				if !p.found || better(od, p.best) {
+					p = partial{found: true, best: od}
 				}
 			})
-
-			if foundAny {
-				results <- OptionalOf(result)
-			} else {
-				results <- OptionalEmpty[T]()
-			}
+			results <- p
 		}()
 	}
 
 	partials := receiveAll(results, parallelCount)
 	gs.failure().rethrow()
 
-	foundAny := false
-	var result T
-	for _, oResult := range partials {
-		if !oResult.IsPresent() {
-			continue
-		}
-
-		if !foundAny {
-			foundAny = true
-			result = oResult.Get()
-			continue
-		}
-
-		if cmp(oResult.Get(), result) > 0 {
-			result = oResult.Get()
+	var result partial
+	for _, p := range partials {
+		if p.found && (!result.found || better(p.best, result.best)) {
+			result = p
 		}
 	}
-
-	if foundAny {
-		return OptionalOf(result)
+	if result.found {
+		return OptionalOf(result.best.data)
 	}
 	return OptionalEmpty[T]()
 }

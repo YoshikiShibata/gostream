@@ -506,25 +506,18 @@ func reduceWithImpl[T, U any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.startTerminal()
-
-	parallelCount := s.parallelCount
-	results := make(chan U, parallelCount)
-	for range parallelCount {
-		go func() {
-			result := identity
-			s.terminalOp(func(t T) {
-				result = accumulator(result, t)
-			})
-			results <- result
-		}()
+	partials := foldChunks(s.orderedElements(), s.parallelCount, func(chunk []orderedData[T]) U {
+		result := identity
+		for _, od := range chunk {
+			result = accumulator(result, od.data)
+		}
+		return result
+	})
+	if len(partials) == 0 {
+		return identity
 	}
-
-	partials := receiveAll(results, parallelCount)
-	s.failure().rethrow()
-
-	result := identity
-	for _, partial := range partials {
+	result := partials[0]
+	for _, partial := range partials[1:] {
 		result = combiner(result, partial)
 	}
 	return result
@@ -549,45 +542,20 @@ func collectImpl[T, R any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.checkNotConsumed()
-
-	// Create the result containers on the caller's goroutine, where a
-	// panic in supplier can be recovered. The pipeline is then cancelled
-	// so that it does not keep running unconsumed.
-	parallelCount := s.parallelCount
-	containers := make([]R, parallelCount)
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				s.Close()
-				panic(r)
-			}
-		}()
-		for i := range containers {
-			containers[i] = supplier()
+	containers := foldChunks(s.orderedElements(), s.parallelCount, func(chunk []orderedData[T]) R {
+		container := supplier()
+		for _, od := range chunk {
+			accumulator(container, od.data)
 		}
-	}()
-
-	s.startTerminal()
-
-	results := make(chan R, parallelCount)
-	for _, result := range containers {
-		go func() {
-			s.terminalOp(func(t T) {
-				accumulator(result, t)
-			})
-			results <- result
-		}()
+		return container
+	})
+	if len(containers) == 0 {
+		return supplier()
 	}
-
-	partials := receiveAll(results, parallelCount)
-	s.failure().rethrow()
-
-	result := supplier()
-	for _, partial := range partials {
-		combiner(result, partial)
+	for _, container := range containers[1:] {
+		combiner(containers[0], container)
 	}
-	return result
+	return containers[0]
 }
 
 // CollectByCollector performs mutable reduction operation on the elements of
@@ -882,11 +850,21 @@ func RangeClosed[T Integer](startInclusive, endInclusive T) Stream[T] {
 // Max returns the maximum element of stream, using the built-in max: for
 // floating-point types, the result is NaN if any element is NaN.
 func Max[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	// The built-in max gives the same result in any order, so a parallel
+	// stream need not hold the elements to combine them in encounter order.
+	if gs, ok := stream.impl.(*genericStream[T]); ok {
+		return gs.reduceUnordered(func(a, b T) T { return max(a, b) })
+	}
 	return stream.ReduceToOptional(func(a, b T) T { return max(a, b) })
 }
 
 // Min returns the minimum element of stream, using the built-in min: for
 // floating-point types, the result is NaN if any element is NaN.
 func Min[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	// The built-in min gives the same result in any order, so a parallel
+	// stream need not hold the elements to combine them in encounter order.
+	if gs, ok := stream.impl.(*genericStream[T]); ok {
+		return gs.reduceUnordered(func(a, b T) T { return min(a, b) })
+	}
 	return stream.ReduceToOptional(func(a, b T) T { return min(a, b) })
 }

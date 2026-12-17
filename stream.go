@@ -236,7 +236,9 @@ func (s Stream[T]) ToSlice() []T { return s.impl.ToSlice() }
 
 // Reduce performs a reduction on the elements of this stream, using
 // the provided identity value and an accumulation function, and returns
-// the reduced value.
+// the reduced value. As in Java, the function must be associative, but not
+// necessarily commutative: a parallel stream combines the elements in
+// encounter order.
 func (s Stream[T]) Reduce(identity T, accumulator function.BinaryOperator[T]) T {
 	return s.impl.Reduce(identity, accumulator)
 }
@@ -252,12 +254,12 @@ func (s Stream[T]) ReduceToOptional(accumulator function.BinaryOperator[T]) *Opt
 // provided comparison function, which returns a negative number when
 // a < b, a positive number when a > b and zero otherwise, like the cmp
 // argument of Sorted and slices.SortFunc. If several elements are minimal,
-// a sequential stream returns the first one.
+// it returns the first one in encounter order, also on a parallel stream.
 func (s Stream[T]) Min(cmp func(a, b T) int) *Optional[T] { return s.impl.Min(cmp) }
 
 // Max returns the maximum element of this stream according to the
 // provided comparison function (see Min). If several elements are
-// maximal, a sequential stream returns the first one.
+// maximal, it returns the first one in encounter order.
 func (s Stream[T]) Max(cmp func(a, b T) int) *Optional[T] { return s.impl.Max(cmp) }
 
 // Count returns the count of elements in this stream.
