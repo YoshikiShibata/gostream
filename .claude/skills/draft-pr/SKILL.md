@@ -12,6 +12,9 @@ Don't commit, push, or open a PR unless the user explicitly asks.
 - `git status`, `git diff master...HEAD` and `git diff` (staged and unstaged), `git log master..HEAD --oneline`.
 - Test evidence: run (or reuse from this session) `go build ./...` and `go test -race -count=1 ./...`. Tick only the
   checklist items that actually ran and passed.
+- If the diff changes the design (stages, close protocol, ordering, panics), the test conventions or CI, check that
+  `CLAUDE.md` and the files under `.claude/` still match it. No test catches a stale statement there. Fix mismatches in
+  the same PR.
 
 ## commit.txt format
 ```

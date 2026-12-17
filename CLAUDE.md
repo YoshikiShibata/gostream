@@ -60,7 +60,7 @@ and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). 
 
 - To add or change a Stream operation, use the `add-stream-op` skill. It covers the interface, both impls, the
   wrapper, tests, and README. README lists every method and has an example for each feature, so keep it in sync.
-- Review concurrency changes in `generic.go` / `stream_func.go` with the `concurrency-reviewer` agent.
+- Review non-trivial concurrency changes in `generic.go` / `stream_func.go` with the `concurrency-reviewer` agent.
 - New files start with `// Copyright © <year> Yoshiki Shibata. All rights reserved.`
 - Workflow: feature branch, then a PR to `master`. The user drafts commit messages and PR bodies in `commit.txt` /
   `pr.txt` (the `draft-pr` skill). These scratch files, `*.test` binaries and `vimlog` are gitignored.

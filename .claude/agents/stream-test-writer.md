@@ -21,6 +21,9 @@ methods). You edit only `*_test.go` files. If a test exposes a bug in non-test c
 - Add a case to `TestNoGoroutines_Sequential` in `nogoroutine_test.go` for any new sequential op or factory. Call
   `p()` inside a user callback.
 - If the op returns a derived stream, check that `OnClose` handlers still fire once through it.
+- For a new parallel op, add an `assertNoLeak` case to `parallel_lifecycle_test.go`: full consumption, short-circuit
+  (`Limit`, `AnyMatch`), and `Close()` without consuming. If the op takes a callback, also add a case to
+  `parallel_panic_test.go` that checks the panic reaches the caller.
 - No sleeps or timing-based assertions.
 
 ## Run

@@ -17,7 +17,7 @@ paths:
 - Prefer a generic **method** on `Stream[T]` to a new top-level function. Add a top-level function only when the
   op needs a constraint (`comparable`, `cmp.Ordered`, `Number`) or takes more than one stream.
 - Use modern Go: range-over-func / `iter.Seq`, `range n` over ints, `slices`, `maps`, `strings.SplitSeq`, `min`/`max`
-  builtins. `go fix` for 1.27 has already been applied, so keep the code in that style.
+  builtins, as `go fix` for Go 1.27 would write it.
 - Return `*Optional[T]` (via `OptionalOf` / `OptionalEmpty`) for "maybe a value" results, as the existing API does.
 - Panic messages follow the existing style, e.g. `"stream has already been operated upon or closed"`, or
   `fmt.Sprintf("maxSize must not be negative: %v", maxSize)`.
