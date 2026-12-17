@@ -78,6 +78,10 @@ func TestParallel_CallbackPanicReachesCaller(t *testing.T) {
 		"FlatMap": func() {
 			src().FlatMap(func(v int) Stream[int] { return Of(boomAt(v)) }).Count()
 		},
+		"FlatMap inner sequential stream": func() {
+			// The inner stream is iterated on the FlatMap goroutine.
+			src().FlatMap(func(v int) Stream[int] { return Of(v, v).Map(boomAt) }).Count()
+		},
 		"FlatMap inner parallel stream": func() {
 			src().FlatMap(func(v int) Stream[int] { return Of(v).Parallel().Map(boomAt) }).Count()
 		},

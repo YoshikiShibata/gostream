@@ -242,10 +242,14 @@ Notes on parallel streams:
   size adapts to the time the functions passed to it take (from 1 element
   for expensive functions up to 1024 for cheap ones). Parallel pays off when
   each element costs about a hundred nanoseconds or more (see
-  `BenchmarkHeavyMap`). `MapMulti` and `FlatMap` still read their input one
-  element at a time.
-  As in Java, a short-circuiting operation may evaluate elements beyond the
-  ones it needs.
+  `BenchmarkHeavyMap`). `MapMulti` still reads its input one element at a
+  time. As in Java, a short-circuiting operation may evaluate elements
+  beyond the ones it needs.
+- A `FlatMap` after `Parallel()` iterates the sequential streams returned by
+  its mapper on its own goroutine, one after another, and reads its input at
+  the rate the inner streams seen so far need to fill a chunk. If later
+  inner streams are larger than earlier ones, it may evaluate input elements
+  that a later `Limit` does not need.
 - `Limit`, `Skip`, `TakeWhile` and `DropWhile` after `Parallel()` operate on
   the order in which elements *arrive*, like Java's unordered streams.
 - A parallel stream can be consumed only once. A second operation panics with

@@ -60,7 +60,7 @@ paths:
 - Validate arguments before starting goroutines, so the panic comes from the call itself.
 - Any goroutine that runs user code must recover into the pipeline's `fail` (`serve`, `fail.recoverPanic`),
   and must check `fail.shouldStop()` before every pull from upstream. A custom stage copies `fail: gs.failure()`;
-  a stage that reads another pipeline (`Concat`, `FlatMap`'s inner stream) sets that
+  a stage that reads another pipeline (`Concat`, `FlatMap`'s parallel inner stream) sets that
   pipeline's `fail.parent`, so that stopping reaches it, and calls `fail.adopt(...)` when it ends.
   Add a case to `parallel_panic_test.go` for every new op that takes a callback.
 - Custom stages (`mapMultiImpl`, `flatMapImpl`, `Concat`) must also stop upstream when downstream closes
