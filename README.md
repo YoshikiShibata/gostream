@@ -221,6 +221,11 @@ Notes on parallel streams:
   know which element comes first until it has seen all of them, so it
   consumes the whole stream: use `FindAny` when any element will do, and
   `Limit` an infinite stream first.
+- A short-circuiting operation (`FindAny`, `AnyMatch`, ...) stops the other
+  workers once it knows the result. It cannot interrupt the part of the
+  pipeline *before* `Parallel()`, so put a selective `Filter` on an infinite
+  stream after `Parallel()`:
+  `Iterate(...).Filter(rare).Parallel().AnyMatch(...)` may never return.
 - `Limit`, `Skip`, `TakeWhile` and `DropWhile` after `Parallel()` operate on
   the order in which elements *arrive*, like Java's unordered streams.
 - A parallel stream can be consumed only once. A second operation panics with

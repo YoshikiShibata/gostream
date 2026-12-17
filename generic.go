@@ -66,8 +66,8 @@ type genericStream[T any] struct {
 	nextData chan orderedData[T]
 
 	// fail records the first panic raised by a user callback in any
-	// goroutine of the pipeline. Stages share it with the stages derived
-	// from them.
+	// goroutine of the pipeline, and tells producers to stop early. Stages
+	// share it with the stages derived from them.
 	fail *pipelineFailure
 }
 
@@ -77,10 +77,22 @@ type genericStream[T any] struct {
 // stage then behaves as if upstream were exhausted: the pipeline drains
 // and finishes through the normal close protocol. The terminal operation
 // re-panics with the recorded value on the caller's goroutine.
+//
+// A short-circuiting terminal operation that knows its result ends the
+// pipeline in the same way, with stop: otherwise it would wait for workers
+// that are still searching for an element that may never come.
 type pipelineFailure struct {
 	once   sync.Once
 	failed atomic.Bool
 	value  any
+
+	// stopped reports that the terminal operation needs no more elements.
+	stopped atomic.Bool
+
+	// parent belongs to the pipeline that reads this one as an input of
+	// Concat or an inner stream of FlatMap. When it ends early, so does
+	// this one.
+	parent atomic.Pointer[pipelineFailure]
 }
 
 func newPipelineFailure() *pipelineFailure { return &pipelineFailure{} }
@@ -97,6 +109,21 @@ func (f *pipelineFailure) record(v any) {
 // stages built without a pipelineFailure.
 func (f *pipelineFailure) hasFailed() bool {
 	return f != nil && f.failed.Load()
+}
+
+// stop tells every producer of the pipeline to finish.
+func (f *pipelineFailure) stop() { f.stopped.Store(true) }
+
+// shouldStop reports whether producers must act as if upstream were
+// exhausted: a panic has been recorded, or the result is already known,
+// here or in a pipeline that reads this one. It is nil-safe like hasFailed.
+func (f *pipelineFailure) shouldStop() bool {
+	for ; f != nil; f = f.parent.Load() {
+		if f.failed.Load() || f.stopped.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // recoverPanic records a panic of the calling goroutine. It must be called
@@ -207,6 +234,11 @@ func (gs *genericStream[T]) checkNotConsumed() {
 // runs parallelCount goroutines, each of which calls terminalClose once
 // when it is done.
 func (gs *genericStream[T]) startTerminal() {
+	gs.startTerminalN(gs.parallelCount)
+}
+
+// startTerminalN is startTerminal for an operation that runs n goroutines.
+func (gs *genericStream[T]) startTerminalN(n int) {
 	gs.lock.Lock()
 	defer gs.lock.Unlock()
 
@@ -214,7 +246,7 @@ func (gs *genericStream[T]) startTerminal() {
 		panic(consumedMessage)
 	}
 	gs.consumed = true
-	gs.terminalCloseCount = gs.parallelCount
+	gs.terminalCloseCount = n
 }
 
 func (gs *genericStream[T]) discard(c <-chan struct{}) {
@@ -277,10 +309,10 @@ func (gs *genericStream[T]) getNextReq() bool {
 }
 
 // getPrevData requests one element from upstream and waits for it. It
-// returns false when upstream is exhausted or a goroutine of the pipeline
-// has panicked, after waking the sibling workers through upstreamDone.
+// returns false when upstream is exhausted or the pipeline must stop early
+// (see shouldStop), after waking the sibling workers through upstreamDone.
 func (gs *genericStream[T]) getPrevData() (orderedData[T], bool) {
-	if gs.fail.hasFailed() {
+	if gs.fail.shouldStop() {
 		gs.wakeSiblings()
 		return orderedData[T]{}, false
 	}
@@ -316,7 +348,8 @@ func (gs *genericStream[T]) terminalOpOrderedData(
 }
 
 // terminalOpMatchOrdered is terminalOpMatch for an operation that needs
-// the encounter order of each element.
+// the encounter order of each element. match returns false once the result
+// is known, which stops the whole pipeline.
 func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T]) bool) {
 	defer gs.terminalClose()
 	defer gs.failure().recoverPanic()
@@ -324,23 +357,27 @@ func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T])
 	gs.nextReq <- struct{}{}
 	for od := range gs.nextData {
 		if !match(od) {
+			gs.failure().stop()
 			break
 		}
 		gs.nextReq <- struct{}{}
 	}
 }
 
+// terminalOpMatch calls match for each element until it returns false, which
+// means that the result is known and stops the whole pipeline.
 func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
-	defer gs.terminalClose()
-	defer gs.failure().recoverPanic()
+	gs.terminalOpMatchOrdered(func(od orderedData[T]) bool { return match(od.data) })
+}
 
-	gs.nextReq <- struct{}{}
-	for od := range gs.nextData {
-		if !match(od.data) {
-			break
-		}
-		gs.nextReq <- struct{}{}
+// searchCount returns the number of goroutines for FindFirst and FindAny. If
+// no stage drops elements, the first element requested is the result. More
+// requests would only evaluate elements that nobody needs, or wait for them.
+func (gs *genericStream[T]) searchCount() int {
+	if gs.gapless {
+		return 1
 	}
+	return gs.parallelCount
 }
 
 func (gs *genericStream[T]) Parallel() streamImpl[T] {
@@ -1042,7 +1079,8 @@ func (gs *genericStream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 // whole stream. Use FindAny when any element will do, or Limit an infinite
 // stream before FindFirst.
 func (gs *genericStream[T]) FindFirst() *Optional[T] {
-	gs.startTerminal()
+	searchCount := gs.searchCount()
+	gs.startTerminalN(searchCount)
 
 	var (
 		lock  sync.Mutex
@@ -1051,7 +1089,7 @@ func (gs *genericStream[T]) FindFirst() *Optional[T] {
 		wg    sync.WaitGroup
 	)
 	gapless := gs.gapless
-	for range gs.parallelCount {
+	for range searchCount {
 		wg.Go(func() {
 			gs.terminalOpMatchOrdered(func(od orderedData[T]) bool {
 				lock.Lock()
@@ -1075,14 +1113,14 @@ func (gs *genericStream[T]) FindFirst() *Optional[T] {
 }
 
 func (gs *genericStream[T]) FindAny() *Optional[T] {
-	gs.startTerminal()
+	searchCount := gs.searchCount()
+	gs.startTerminalN(searchCount)
 
 	var found int64 = 0
 	var wg sync.WaitGroup
 
-	parallelCount := gs.parallelCount
-	results := make(chan T, parallelCount)
-	for range parallelCount {
+	results := make(chan T, searchCount)
+	for range searchCount {
 
 		wg.Go(func() {
 

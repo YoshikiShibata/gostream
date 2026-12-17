@@ -93,8 +93,7 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 
 		for range nextReq {
 			lock.Lock()
-			if !exhausted && fail.hasFailed() {
-				// Another goroutine of the pipeline panicked.
+			if !exhausted && fail.shouldStop() {
 				exhausted = true
 				if inFlight == 0 {
 					finish()
@@ -211,10 +210,6 @@ func mapMultiImpl[T, R any](
 		defer fail.recoverPanic()
 
 		for range nextReq {
-			if fail.hasFailed() {
-				return
-			}
-
 			// If we still have buffered outputs from the previous input,
 			// emit one and wait for the next request.
 			if bufIdx < len(buffered) {
@@ -227,6 +222,11 @@ func mapMultiImpl[T, R any](
 			// Otherwise pull from upstream until the mapper produces at
 			// least one output, or upstream is exhausted.
 			for {
+				// The mapper may emit nothing for a long time, so check
+				// before each element, not only for each request.
+				if fail.shouldStop() {
+					return
+				}
 				gs.nextReq <- struct{}{}
 				od, ok := <-gs.nextData
 				if !ok {
@@ -322,7 +322,7 @@ func flatMapImpl[T, R any](
 
 		for range nextReq {
 			for {
-				if fail.hasFailed() {
+				if fail.shouldStop() {
 					return
 				}
 				if rgs == nil {
@@ -340,6 +340,7 @@ func flatMapImpl[T, R any](
 						// before); this panics with consumedMessage.
 						inner.markConsumed()
 					}
+					inner.failure().parent.Store(fail)
 					rgs = inner
 				}
 
@@ -734,6 +735,10 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		nextData:      make(chan orderedData[T]),
 		fail:          newPipelineFailure(),
 	}
+	ags.failure().parent.Store(gs.fail)
+	if bgs != nil {
+		bgs.failure().parent.Store(gs.fail)
+	}
 
 	go func() {
 		cur := ags
@@ -761,8 +766,8 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 
 		for range gs.nextReq {
 			for {
-				if gs.fail.hasFailed() {
-					return // a downstream goroutine panicked
+				if gs.fail.shouldStop() {
+					return
 				}
 				cur.nextReq <- struct{}{}
 				od, ok := <-cur.nextData
@@ -784,6 +789,7 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 				close(ags.nextReq)
 				if bgs == nil {
 					bgs = bss.toGenericStream()
+					bgs.failure().parent.Store(gs.fail)
 				}
 				cur = bgs
 				switchedToB = true
