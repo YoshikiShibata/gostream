@@ -46,7 +46,8 @@ and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). 
 5. Short-circuit / order-sensitive ops on `genericStream` (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) run with
    `parallelCount = 1` and see elements in *arrival* order after `Parallel()` (like Java's unordered streams).
    `ToSlice`, `FindFirst`, `Min` / `Max` and the reductions (`Reduce*`, `Collect`) respect encounter order
-   (`orderedData.order`); like Java, the reductions need only an associative function. A parallel `FindFirst` stops at order 0
+   (`orderedData.order`; chunks' orders never interleave, so `orderedValues` sorts whole chunks); like Java, the
+   reductions need only an associative function. A parallel `FindFirst` stops at order 0
    only if the stage is `gapless` (no upstream stage can drop elements); otherwise it consumes the whole stream.
    New stages that may drop elements must set `gapless = false`.
 6. **Every goroutine ends** after full consumption, a short-circuit, or `Close()` on an abandoned parallel
