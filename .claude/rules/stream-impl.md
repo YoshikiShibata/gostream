@@ -32,7 +32,9 @@ paths:
   different goroutines.
 
 ## genericStream patterns
-- Each intermediate op starts with `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
+- Validate arguments before `gs.markConsumed()`: `Close()` does nothing on a consumed stage, so a panic after it leaks
+  the pipeline.
+- Each intermediate op then calls `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
   (`for range newGS.parallelCount { go newGS.op(...) }`). An op that may return the receiver itself (e.g.
   `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
 - Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run

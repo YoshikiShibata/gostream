@@ -107,10 +107,12 @@ func TestParallel_CallbackPanicReachesCaller(t *testing.T) {
 			src().Reduce(0, func(a, b int) int { boomAt(b); return a + b })
 		},
 		"ReduceToOptional": func() {
-			src().ReduceToOptional(func(a, b int) int { boomAt(b); return a + b })
+			// panicAt is the first argument when it is the first element a
+			// worker receives.
+			src().ReduceToOptional(func(a, b int) int { boomAt(a); boomAt(b); return a + b })
 		},
-		"Min":       func() { src().Min(func(a, b int) int { boomAt(a); return a - b }) },
-		"Max":       func() { src().Max(func(a, b int) int { boomAt(b); return a - b }) },
+		"Min":       func() { src().Min(func(a, b int) int { boomAt(a); boomAt(b); return a - b }) },
+		"Max":       func() { src().Max(func(a, b int) int { boomAt(a); boomAt(b); return a - b }) },
 		"AnyMatch":  func() { src().AnyMatch(boomPredicate(false)) },
 		"AllMatch":  func() { src().AllMatch(boomPredicate(true)) },
 		"NoneMatch": func() { src().NoneMatch(boomPredicate(false)) },

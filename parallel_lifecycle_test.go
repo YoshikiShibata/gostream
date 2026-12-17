@@ -10,6 +10,7 @@ import (
 	"runtime/pprof"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -503,6 +504,83 @@ func TestFindFirst_ParallelShortCircuitsWithoutGaps(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("FindFirst did not stop on an infinite stream")
 				}
+			})
+		})
+	}
+}
+
+// The source must not evaluate an element before downstream requests it.
+// Evaluating ahead runs user callbacks after the terminal operation has
+// returned, and can panic or block on an element nobody asked for.
+func TestParallel_SourceEvaluatesOnlyRequestedElements(t *testing.T) {
+	t.Run("short-circuit", func(t *testing.T) {
+		var evaluated atomic.Int64
+		assertNoLeak(t, func() {
+			got := Of(1, 2, 3).
+				Peek(func(int) { evaluated.Add(1) }).
+				Parallel().Limit(1).ToSlice()
+			if !slices.Equal(got, []int{1}) {
+				t.Errorf("got %v, want [1]", got)
+			}
+		})
+		if n := evaluated.Load(); n != 1 {
+			t.Errorf("evaluated %d elements, want 1", n)
+		}
+	})
+
+	t.Run("closed without consuming", func(t *testing.T) {
+		var evaluated atomic.Int64
+		assertNoLeak(t, func() {
+			Of(1, 2, 3).Peek(func(int) { evaluated.Add(1) }).Parallel().Close()
+		})
+		if n := evaluated.Load(); n != 0 {
+			t.Errorf("evaluated %d elements, want 0", n)
+		}
+	})
+
+	t.Run("panic on an element not requested", func(t *testing.T) {
+		for range 100 {
+			got := Of(1, 2).Map(func(v int) int {
+				if v == 2 {
+					panic("element 2 was not requested")
+				}
+				return v
+			}).Parallel().Limit(1).ToSlice()
+			if !slices.Equal(got, []int{1}) {
+				t.Fatalf("got %v, want [1]", got)
+			}
+		}
+	})
+
+	t.Run("supplier blocks on the next element", func(t *testing.T) {
+		c := make(chan int, 1)
+		c <- 1
+		defer close(c) // releases the source if the test fails
+		assertNoLeak(t, func() {
+			got := Generate(func() int { return <-c }).Parallel().Limit(1).ToSlice()
+			if !slices.Equal(got, []int{1}) {
+				t.Errorf("got %v, want [1]", got)
+			}
+		})
+	})
+}
+
+// A rejected argument must leave the stream unconsumed, so that Close can
+// still release the pipeline.
+func TestParallel_NegativeArgumentDoesNotLeak(t *testing.T) {
+	tests := map[string]struct {
+		op   func(Stream[int])
+		want string
+	}{
+		"Limit": {func(s Stream[int]) { s.Limit(-1) }, "maxSize must not be negative: -1"},
+		"Skip":  {func(s Stream[int]) { s.Skip(-1) }, "n must not be negative: -1"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assertNoLeak(t, func() {
+				s := Of(1, 2, 3).Parallel()
+				assertPanicsWith(t, tt.want, func() { tt.op(s) })
+				s.Close()
 			})
 		})
 	}

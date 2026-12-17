@@ -57,18 +57,24 @@ func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStrea
 		}()
 		defer fail.recoverPanic()
 
+		// requested waits for downstream to request an element. It returns
+		// false if the pipeline has finished or one of its goroutines has
+		// panicked. Wait before upstream evaluates an element, not after:
+		// evaluating ahead would run user callbacks that nobody asked for,
+		// possibly after the terminal operation has returned.
+		requested := func() bool {
+			_, ok := <-nextReq
+			return ok && !fail.hasFailed()
+		}
+		if !requested() {
+			return
+		}
+
 		order := uint64(0)
 		upstream(func(v T) bool {
-			if fail.hasFailed() {
-				return false // a goroutine of the pipeline panicked
-			}
-			_, ok := <-nextReq
-			if !ok {
-				return false
-			}
 			nextData <- orderedData[T]{order: order, data: v}
 			order++
-			return true
+			return requested()
 		})
 	}()
 

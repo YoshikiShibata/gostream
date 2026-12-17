@@ -536,13 +536,12 @@ func (gs *genericStream[T]) peek(action function.Consumer[T]) {
 }
 
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
-	gs.markConsumed()
-
-	// Validate on the caller's goroutine: a panic inside the worker
-	// goroutine could not be recovered and would crash the program.
+	// Validate before markConsumed: Close does nothing on a consumed stage,
+	// so a panic after it would leave the pipeline running forever.
 	if maxSize < 0 {
 		panic(fmt.Sprintf("maxSize must not be negative: %v", maxSize))
 	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
 	newGS.gapless = false // may drop elements
@@ -578,11 +577,11 @@ func (gs *genericStream[T]) limit(maxSize int) {
 }
 
 func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
-	gs.markConsumed()
-
+	// Validate before markConsumed, as in Limit.
 	if n < 0 {
 		panic(fmt.Sprintf("n must not be negative: %v", n))
 	}
+	gs.markConsumed()
 
 	newGS := newGenericStream(gs)
 	newGS.gapless = false // may drop elements
