@@ -209,7 +209,11 @@ func (s Stream[T]) MapMulti[R any](mapper func(t T, emit func(R))) Stream[R] {
 
 // ReduceWith performs a reduction on the elements of this stream, using
 // the provided identity value of type U, an accumulation function and a
-// combining function. It is the U-typed counterpart of Reduce.
+// combining function. It is the U-typed counterpart of Reduce. As in Java,
+// accumulator and combiner must be associative, but not necessarily
+// commutative, and combiner(identity, u) must equal u. A parallel stream
+// combines the partial results in encounter order, and does not call
+// combiner if it reduces a single chunk.
 func (s Stream[T]) ReduceWith[U any](
 	identity U,
 	accumulator function.BiFunction[U, T, U],
@@ -219,7 +223,10 @@ func (s Stream[T]) ReduceWith[U any](
 }
 
 // Collect performs a mutable reduction on the elements of this stream,
-// returning a container of type R.
+// returning a container of type R. combiner(a, b) merges b into a. As in
+// Java, accumulator and combiner must be associative, but not necessarily
+// commutative. A parallel stream combines the containers in encounter order,
+// and does not call combiner if it reduces a single chunk.
 func (s Stream[T]) Collect[R any](
 	supplier function.Supplier[R],
 	accumulator function.BiConsumer[R, T],
