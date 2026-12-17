@@ -214,12 +214,19 @@ primes := gostream.RangeClosed[int64](2, 10_000).
 
 Notes on parallel streams:
 
-- `ToSlice` and `FindFirst` return elements in encounter order. A parallel
-  `FindFirst` stops as soon as the first element arrives if no element can
-  have been dropped upstream (only `Map`, `Peek`, `MapMulti`, `Sequential`
-  since `Parallel()`). In that case `FindFirst` and `FindAny` request one
-  element at a time, so their mappers do not run concurrently. After a `Filter`, `Distinct`, `Limit`, ... it cannot
-  know which element comes first until it has seen all of them, so it
+- `ToSlice` and `FindFirst` return elements in encounter order.
+- As in Java, the reductions (`Reduce`, `ReduceToOptional`, `ReduceWith`,
+  `Collect` and the collectors) give the same result as a sequential stream
+  for any associative function, such as string concatenation: they combine
+  the elements in encounter order. To do so, they hold every element in
+  memory before combining them, as `ToSlice` does. `Min` and `Max` return
+  the first of several equal elements.
+- A parallel `FindFirst` stops as soon as the first element arrives if no
+  element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,
+  `Sequential` since `Parallel()`). In that case `FindFirst` and `FindAny`
+  request one element at a time, so their mappers do not run concurrently.
+  After a `Filter`, `Distinct`, `Limit`, ... it cannot know which element
+  comes first until it has seen all of them, so it
   consumes the whole stream: use `FindAny` when any element will do, and
   `Limit` an infinite stream first.
 - A short-circuiting operation (`FindAny`, `AnyMatch`, ...) stops the other

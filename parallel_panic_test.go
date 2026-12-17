@@ -146,6 +146,11 @@ func TestParallel_CallbackPanicReachesCaller(t *testing.T) {
 	}
 	for name, f := range tests {
 		t.Run(name, func(t *testing.T) {
+			if strings.HasSuffix(name, " combiner") && goMaxProcs == 1 {
+				// A single worker reduces a single chunk, so, as in
+				// Java, the combiner is never called.
+				t.Skip("the combiner is not called with GOMAXPROCS=1")
+			}
 			assertPanicsOnCaller(t, isBoom, f)
 		})
 	}

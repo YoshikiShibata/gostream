@@ -209,7 +209,11 @@ func (s Stream[T]) MapMulti[R any](mapper func(t T, emit func(R))) Stream[R] {
 
 // ReduceWith performs a reduction on the elements of this stream, using
 // the provided identity value of type U, an accumulation function and a
-// combining function. It is the U-typed counterpart of Reduce.
+// combining function. It is the U-typed counterpart of Reduce. As in Java,
+// accumulator and combiner must be associative, but not necessarily
+// commutative, and combiner(identity, u) must equal u. A parallel stream
+// combines the partial results in encounter order, and does not call
+// combiner if it reduces a single chunk.
 func (s Stream[T]) ReduceWith[U any](
 	identity U,
 	accumulator function.BiFunction[U, T, U],
@@ -219,7 +223,10 @@ func (s Stream[T]) ReduceWith[U any](
 }
 
 // Collect performs a mutable reduction on the elements of this stream,
-// returning a container of type R.
+// returning a container of type R. combiner(a, b) merges b into a. As in
+// Java, accumulator and combiner must be associative, but not necessarily
+// commutative. A parallel stream combines the containers in encounter order,
+// and does not call combiner if it reduces a single chunk.
 func (s Stream[T]) Collect[R any](
 	supplier function.Supplier[R],
 	accumulator function.BiConsumer[R, T],
@@ -236,7 +243,9 @@ func (s Stream[T]) ToSlice() []T { return s.impl.ToSlice() }
 
 // Reduce performs a reduction on the elements of this stream, using
 // the provided identity value and an accumulation function, and returns
-// the reduced value.
+// the reduced value. As in Java, the function must be associative, but not
+// necessarily commutative: a parallel stream combines the elements in
+// encounter order.
 func (s Stream[T]) Reduce(identity T, accumulator function.BinaryOperator[T]) T {
 	return s.impl.Reduce(identity, accumulator)
 }
@@ -252,12 +261,12 @@ func (s Stream[T]) ReduceToOptional(accumulator function.BinaryOperator[T]) *Opt
 // provided comparison function, which returns a negative number when
 // a < b, a positive number when a > b and zero otherwise, like the cmp
 // argument of Sorted and slices.SortFunc. If several elements are minimal,
-// a sequential stream returns the first one.
+// it returns the first one in encounter order, also on a parallel stream.
 func (s Stream[T]) Min(cmp func(a, b T) int) *Optional[T] { return s.impl.Min(cmp) }
 
 // Max returns the maximum element of this stream according to the
 // provided comparison function (see Min). If several elements are
-// maximal, a sequential stream returns the first one.
+// maximal, it returns the first one in encounter order.
 func (s Stream[T]) Max(cmp func(a, b T) int) *Optional[T] { return s.impl.Max(cmp) }
 
 // Count returns the count of elements in this stream.
