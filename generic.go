@@ -371,6 +371,18 @@ func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
 	gs.terminalOpMatchOrdered(func(od orderedData[T]) bool { return match(od.data) })
 }
 
+// forEachOrdered calls yield for each element in encounter order until it
+// returns false, on the caller's goroutine. It keeps a single request in
+// flight, so every stage handles one element at a time and elements arrive
+// in encounter order, even after a Filter. When yield returns false, the
+// pipeline stops as after a short-circuit. A panic in the pipeline or in
+// yield is re-raised once the pipeline has finished.
+func (gs *genericStream[T]) forEachOrdered(yield func(T) bool) {
+	gs.startTerminalN(1)
+	gs.terminalOpMatchOrdered(func(od orderedData[T]) bool { return yield(od.data) })
+	gs.failure().rethrow()
+}
+
 // searchCount returns the number of goroutines for FindFirst and FindAny. If
 // no stage drops elements, the first element requested is the result. More
 // requests would only evaluate elements that nobody needs, or wait for them.

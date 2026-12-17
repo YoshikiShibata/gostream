@@ -279,12 +279,15 @@ func flatMapImpl[T, R any](
 							return true
 						})
 					} else {
-						for _, r := range rStream.ToSlice() {
+						// Read a parallel inner stream one element at a
+						// time, as Java does: it may be infinite.
+						rStream.impl.(*genericStream[R]).forEachOrdered(func(r R) bool {
 							if !yield(r) {
 								stopped = true
-								break
+								return false
 							}
-						}
+							return true
+						})
 					}
 					return !stopped
 				})

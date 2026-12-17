@@ -693,3 +693,54 @@ func TestParallel_NoCallbackAfterShortCircuit(t *testing.T) {
 		}
 	}
 }
+
+// A sequential FlatMap reads a parallel inner stream one element at a time,
+// as Java does: it must not wait for an infinite inner stream to end.
+func TestFlatMap_SequentialOverParallelInnerStream(t *testing.T) {
+	naturals := func() Stream[int] { return Iterate(0, func(v int) int { return v + 1 }) }
+	odd := func(v int) bool { return v%2 == 1 }
+
+	t.Run("infinite inner stream", func(t *testing.T) {
+		assertNoLeak(t, func() {
+			assertReturns(t, func() {
+				got := Of(1, 2).FlatMap(func(int) Stream[int] {
+					return naturals().Parallel().Filter(odd)
+				}).Limit(3).ToSlice()
+				if want := []int{1, 3, 5}; !slices.Equal(got, want) {
+					t.Errorf("got %v, want %v", got, want)
+				}
+			})
+		})
+	})
+
+	t.Run("encounter order", func(t *testing.T) {
+		assertNoLeak(t, func() {
+			got := Of(10, 20).FlatMap(func(base int) Stream[int] {
+				return Range(base, base+5).Parallel().Filter(odd).Map(identity)
+			}).ToSlice()
+			if want := []int{11, 13, 21, 23}; !slices.Equal(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("panic in inner stream", func(t *testing.T) {
+		assertNoLeak(t, func() {
+			assertPanicsOnCaller(t, isBoom, func() {
+				Of(1).FlatMap(func(int) Stream[int] {
+					return Of(intRange(1000)...).Parallel().Map(boomAt)
+				}).Count()
+			})
+		})
+	})
+
+	t.Run("panic downstream", func(t *testing.T) {
+		assertNoLeak(t, func() {
+			assertPanicsOnCaller(t, isBoom, func() {
+				Of(1).FlatMap(func(int) Stream[int] {
+					return naturals().Parallel()
+				}).ForEach(func(v int) { boomAt(v) })
+			})
+		})
+	})
+}

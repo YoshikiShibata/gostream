@@ -235,6 +235,9 @@ Notes on parallel streams:
   input of `Concat` or a sequential stream returned by a `FlatMap` mapper.
   Put a selective `Filter` on an infinite stream after `Parallel()`:
   `Iterate(...).Filter(rare).Parallel().AnyMatch(...)` may never return.
+- A sequential `FlatMap` reads a parallel stream returned by its mapper one
+  element at a time, in encounter order, as Java does. The inner stream may
+  be infinite, but its stages then do not run concurrently.
 - `Limit`, `Skip`, `TakeWhile` and `DropWhile` after `Parallel()` operate on
   the order in which elements *arrive*, like Java's unordered streams.
 - A parallel stream can be consumed only once. A second operation panics with
