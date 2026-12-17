@@ -546,6 +546,50 @@ func BenchmarkPipelineFilterSortCollect(b *testing.B) {
 	}
 }
 
+// --- 4b. CPU-heavy per-element work ---
+
+// heavySink keeps the compiler from optimizing the heavy work away.
+var heavySink int
+
+// spin does iters rounds of xorshift on v. The result depends on every round,
+// so the loop cannot be eliminated, and its cost grows linearly with iters.
+func spin(v, iters int) int {
+	x := uint64(v) | 1
+	for range iters {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+	}
+	return int(x & 0xffff)
+}
+
+// BenchmarkHeavyMap shows where Parallel starts to pay off. The other
+// benchmarks do a few nanoseconds of work per element, so they measure only
+// the per-element channel overhead of genericStream. Here each element costs
+// work rounds of spin, from tens of nanoseconds to tens of microseconds.
+func BenchmarkHeavyMap(b *testing.B) {
+	const size = 10_000
+	data := makeIntData(size)
+	for _, work := range []int{10, 100, 1_000, 10_000} {
+		for _, parallel := range []bool{false, true} {
+			name := fmt.Sprintf("work=%d/parallel=%v", work, parallel)
+			b.Run(name, func(b *testing.B) {
+				for b.Loop() {
+					s := Of(data...)
+					if parallel {
+						s = s.Parallel()
+					}
+					heavySink = s.Map(func(v int) int {
+						return spin(v, work)
+					}).Reduce(0, func(a, b int) int {
+						return a + b
+					})
+				}
+			})
+		}
+	}
+}
+
 // --- 5. Stream creation ---
 
 func BenchmarkOf(b *testing.B) {
