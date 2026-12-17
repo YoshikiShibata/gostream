@@ -56,7 +56,8 @@ and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). 
    normal close protocol. The terminal op calls `fail.rethrow()` on the caller's goroutine once its goroutines have
    finished, and runs user combiners only after receiving every partial result. `parallel_panic_test.go` covers this.
    A short-circuiting terminal op that knows its result calls `fail.stop()`, which ends the pipeline in the same way.
-   It still waits for its goroutines, so no user callback runs after it returns.
+   It still waits for the goroutines of the stages after `Parallel()`, so none of their callbacks runs after it
+   returns. The sequential stages before `Parallel()` run on the source goroutine, which it does not wait for.
 
 ## Working on this repo
 
