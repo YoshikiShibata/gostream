@@ -5,6 +5,7 @@ package gostream
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/YoshikiShibata/gostream/function"
 )
@@ -191,22 +192,11 @@ func flatMapImpl[T, R any](
 
 	nextReq := make(chan int)
 	nextData := make(chan []orderedData[R])
-
-	var rgs *genericStream[R]
 	fail := gs.failure()
 
 	go func() {
-		// pending holds the elements of upstream not mapped yet: upstream
-		// may send more than requested.
-		var pending []orderedData[T]
-
-		// The elements of each inner stream are placed after those of the
-		// previous ones: their orders are shifted past the largest order
-		// seen so far. A parallel inner stream sends its chunks in any
-		// order.
-		offset := uint64(0)
-		maxOrder := uint64(0)
-		seen := false
+		// rgs is the parallel inner stream being read, if any.
+		var rgs *genericStream[R]
 
 		// Whether upstream is exhausted, a panic was recorded, or
 		// downstream closed nextReq early: stop the current inner stream,
@@ -223,62 +213,165 @@ func flatMapImpl[T, R any](
 		}()
 		defer fail.recoverPanic()
 
-		for n := range nextReq {
+		// n is the size of the pending request. This goroutine always
+		// holds one, until downstream closes nextReq.
+		n, ok := <-nextReq
+		if !ok {
+			return
+		}
+
+		// want is the number of elements that the next chunk collects:
+		// at most n, and fewer when collecting them has been slow (a
+		// slow inner stream), as in newSource. start is when collecting
+		// the next chunk began.
+		var size chunkSizer
+		want := min(n, size.next())
+		start := time.Now()
+
+		// answer sends c downstream and waits for the next request. It
+		// returns false if downstream has finished.
+		answer := func(c []orderedData[R]) bool {
+			nextData <- c
+			n, ok = <-nextReq
+			want = min(n, size.next())
+			start = time.Now()
+			return ok
+		}
+
+		// out collects the elements of the next chunk, from as many inner
+		// streams as it takes. order is the order of the next element.
+		var out []orderedData[R]
+		order := uint64(0)
+
+		// inputs and outputs count the elements of upstream mapped so far
+		// and the elements their inner streams had. Upstream is asked for
+		// as many elements as should fill the room left in out at the
+		// rate seen so far, and for one element before anything has been
+		// emitted. Asking for one element at a time would cost a hand-off
+		// per element of upstream, which dominates with small inner
+		// streams; asking for more than that rate gives would evaluate
+		// elements of upstream that may not be needed (Limit). Elements
+		// are still evaluated ahead when later inner streams turn out
+		// larger than earlier ones.
+		inputs, outputs := 0, 0
+
+		// emit adds r to out and answers the request once out holds want
+		// elements. Called from the iteration of a
+		// sequential inner stream, it suspends that iteration until the
+		// next request: no element is evaluated before it is requested.
+		// It returns false when the stage must end.
+		emit := func(r R) bool {
+			out = append(out, orderedData[R]{order: order, data: r})
+			order++
+			outputs++
+			if len(out) >= want {
+				size.observe(len(out), time.Since(start))
+				c := out
+				out = nil
+				if !answer(c) {
+					return false
+				}
+			}
+			return !fail.shouldStop()
+		}
+
+		// pending holds the elements of upstream not mapped yet: upstream
+		// may send more than requested.
+		var pending []orderedData[T]
+		for {
+			if fail.shouldStop() {
+				return
+			}
+			if len(pending) == 0 {
+				k := 1
+				if outputs > 0 {
+					k = max(1, min(maxChunkSize, (want-len(out))*inputs/outputs))
+				}
+				gs.nextReq <- k
+				c, ok := <-gs.nextData
+				if !ok {
+					if len(out) > 0 {
+						nextData <- out // answers the pending request
+					}
+					return
+				}
+				pending = c
+			}
+			od := pending[0]
+			pending = pending[1:]
+			inputs++
+
+			r := mapper(od.data)
+
+			// A sequential inner stream is iterated on this goroutine:
+			// starting a source goroutine for each one would cost far
+			// more than the elements of a small inner stream.
+			if rss, isSeq := r.impl.(*seqStream[R]); isSeq {
+				stopped := false
+				rss.seq(func(v R) bool {
+					if !emit(v) {
+						stopped = true
+						return false
+					}
+					return true
+				})
+				if stopped {
+					return
+				}
+				continue
+			}
+
+			// A parallel inner stream sends its chunks in any order, so
+			// each of them is sent on its own, after the elements
+			// collected so far, with its orders shifted past them.
+			inner := r.impl.(*genericStream[R])
+			// The mapper may return a parallel stream that has already
+			// been consumed (or returned before); this panics with
+			// consumedMessage before rgs is set, so that the deferred
+			// function does not close a channel this stage does not own.
+			inner.markConsumed()
+			inner.failure().parent.Store(fail)
+			rgs = inner
+			if len(out) > 0 {
+				c := out
+				out = nil
+				if !answer(c) {
+					return
+				}
+			}
+			base := order
+			maxOrder := uint64(0)
+			seen := false
 			for {
 				if fail.shouldStop() {
 					return
 				}
-				if rgs == nil {
-					if len(pending) == 0 {
-						// One element at a time, as in mapMultiImpl.
-						gs.nextReq <- 1
-						c, ok := <-gs.nextData
-						if !ok {
-							return
-						}
-						pending = c
-					}
-					od := pending[0]
-					pending = pending[1:]
-
-					r := mapper(od.data)
-					inner := asGenericStream(r.impl)
-					if _, isGen := r.impl.(*genericStream[R]); isGen {
-						// The mapper may return a parallel stream that
-						// has already been consumed (or returned
-						// before); this panics with consumedMessage.
-						inner.markConsumed()
-					}
-					inner.failure().parent.Store(fail)
-					rgs = inner
-				}
-
 				rgs.nextReq <- n
 				c, ok := <-rgs.nextData
 				if !ok {
-					inner := rgs
-					close(rgs.nextReq)
-					rgs = nil
-					// A panic in the inner pipeline ends the inner
-					// stream early; report it as a panic of this one.
-					if fail.adopt(inner.fail) {
-						return
-					}
-					if seen {
-						offset += maxOrder + 1
-						seen = false
-					}
-					continue
+					break
 				}
+				outputs += len(c)
 				for i := range c {
 					if !seen || c[i].order > maxOrder {
 						maxOrder = c[i].order
 						seen = true
 					}
-					c[i].order += offset
+					c[i].order += base
 				}
-				nextData <- c
-				break
+				if !answer(c) {
+					return
+				}
+			}
+			close(rgs.nextReq)
+			rgs = nil
+			// A panic in the inner pipeline ends the inner stream early;
+			// report it as a panic of this one.
+			if fail.adopt(inner.fail) {
+				return
+			}
+			if seen {
+				order = base + maxOrder + 1
 			}
 		}
 	}()
