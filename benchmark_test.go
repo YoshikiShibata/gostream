@@ -100,6 +100,28 @@ func BenchmarkFlatMap(b *testing.B) {
 	}
 }
 
+func BenchmarkMapMulti(b *testing.B) {
+	for _, size := range benchSizes {
+		data := makeIntData(size)
+		for _, parallel := range []bool{false, true} {
+			name := fmt.Sprintf("size=%d/parallel=%v", size, parallel)
+			b.Run(name, func(b *testing.B) {
+				for b.Loop() {
+					s := Of(data...)
+					if parallel {
+						s = s.Parallel()
+					}
+					s.MapMulti(func(v int, emit func(int)) {
+						emit(v)
+						emit(v + 1)
+						emit(v + 2)
+					}).Count()
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkSorted(b *testing.B) {
 	for _, size := range benchSizes {
 		data := makeShuffledData(size)

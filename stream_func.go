@@ -93,8 +93,6 @@ func mapMultiImpl[T, R any](
 	fail := gs.failure()
 
 	go func() {
-		order := uint64(0)
-
 		// Whether upstream is exhausted, mapper panicked, or downstream
 		// closed nextReq early: finish this stage, stop upstream, and
 		// absorb further requests until downstream closes nextReq.
@@ -106,35 +104,77 @@ func mapMultiImpl[T, R any](
 		}()
 		defer fail.recoverPanic()
 
-		// Each request is answered with every element that the mapper
-		// emits for one element of upstream. Elements for which it emits
-		// nothing are skipped. Upstream is asked for one element at a time:
-		// the number of elements requested says nothing about the number
-		// of upstream elements needed, and evaluating more of them could
-		// block or panic on elements that nobody needs (Limit).
-		for range nextReq {
-			for {
-				// The mapper may emit nothing for a long time, so check
-				// before each element, not only for each request.
-				if fail.shouldStop() {
-					return
-				}
-				gs.nextReq <- 1
+		// n is the size of the pending request. This goroutine always
+		// holds one, until downstream closes nextReq.
+		n, ok := <-nextReq
+		if !ok {
+			return
+		}
+
+		// want is the number of elements that the next chunk collects:
+		// at most n, and fewer when collecting them has been slow (a slow
+		// mapper), as in newSource. start is when collecting the next
+		// chunk began.
+		var size chunkSizer
+		want := min(n, size.next())
+		start := time.Now()
+
+		// out collects the elements of the next chunk, from as many
+		// elements of upstream as it takes.
+		var out []orderedData[R]
+		order := uint64(0)
+
+		// inputs and outputs count the elements of upstream mapped so far
+		// and the elements the mapper emitted for them. Upstream is asked
+		// for as many elements as should fill the room left in out at the
+		// rate seen so far (upstreamRequest), as in flatMapImpl.
+		inputs, outputs := 0, 0
+
+		// emit collects every element the mapper emits for one element of
+		// upstream; they are sent once the mapper returns. The mapper
+		// cannot be interrupted, so suspending it in emit would leave it
+		// running after downstream has finished: its callbacks and panics
+		// would come after the terminal op returned. Like Java, an
+		// element's emissions are therefore buffered whole.
+		emit := func(r R) {
+			out = append(out, orderedData[R]{order: order, data: r})
+			order++
+			outputs++
+		}
+
+		// pending holds the elements of upstream not mapped yet: upstream
+		// may send more than requested.
+		var pending []orderedData[T]
+		for {
+			// The mapper may emit nothing for a long time, so check
+			// before each element, not only for each request.
+			if fail.shouldStop() {
+				return
+			}
+			if len(pending) == 0 {
+				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
 				c, ok := <-gs.nextData
 				if !ok {
+					if len(out) > 0 {
+						nextData <- out // answers the pending request
+					}
 					return
 				}
-				var emitted []orderedData[R]
-				for _, od := range c {
-					mapper(od.data, func(r R) {
-						emitted = append(emitted, orderedData[R]{order: order, data: r})
-						order++
-					})
+				pending = c
+			}
+			od := pending[0]
+			pending = pending[1:]
+			inputs++
+			mapper(od.data, emit)
+			if len(out) >= want {
+				size.observe(len(out), time.Since(start))
+				nextData <- out
+				out = nil
+				if n, ok = <-nextReq; !ok {
+					return
 				}
-				if len(emitted) > 0 {
-					nextData <- emitted
-					break
-				}
+				want = min(n, size.next())
+				start = time.Now()
 			}
 		}
 	}()
@@ -146,6 +186,26 @@ func mapMultiImpl[T, R any](
 		nextData:      nextData,
 		fail:          fail,
 	}
+}
+
+// upstreamRequest returns the number of elements of upstream that
+// mapMultiImpl and flatMapImpl ask for to fill room more elements, after
+// inputs elements of upstream gave outputs elements: as many as should fill
+// room at that rate, and one before anything has been emitted. Asking for
+// one element at a time would cost a hand-off per element of upstream,
+// which dominates when each element gives few; asking for more would
+// evaluate elements of upstream that may not be needed (Limit). Elements are
+// still evaluated ahead when later elements give more than earlier ones.
+//
+// The result never exceeds room, like Filter, which reads at most as many
+// elements as were requested: when elements give fewer than one element
+// each, the rate alone would ask for elements that may block or panic
+// although no downstream stage needs them.
+func upstreamRequest(room, inputs, outputs int) int {
+	if outputs == 0 {
+		return 1
+	}
+	return max(1, min(room, room*inputs/outputs))
 }
 
 // flatMapImpl applies mapper to each element of impl and flattens the resulting
@@ -246,13 +306,7 @@ func flatMapImpl[T, R any](
 		// inputs and outputs count the elements of upstream mapped so far
 		// and the elements their inner streams had. Upstream is asked for
 		// as many elements as should fill the room left in out at the
-		// rate seen so far, and for one element before anything has been
-		// emitted. Asking for one element at a time would cost a hand-off
-		// per element of upstream, which dominates with small inner
-		// streams; asking for more than that rate gives would evaluate
-		// elements of upstream that may not be needed (Limit). Elements
-		// are still evaluated ahead when later inner streams turn out
-		// larger than earlier ones.
+		// rate seen so far (upstreamRequest).
 		inputs, outputs := 0, 0
 
 		// emit adds r to out and answers the request once out holds want
@@ -283,11 +337,7 @@ func flatMapImpl[T, R any](
 				return
 			}
 			if len(pending) == 0 {
-				k := 1
-				if outputs > 0 {
-					k = max(1, min(maxChunkSize, (want-len(out))*inputs/outputs))
-				}
-				gs.nextReq <- k
+				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
 				c, ok := <-gs.nextData
 				if !ok {
 					if len(out) > 0 {
