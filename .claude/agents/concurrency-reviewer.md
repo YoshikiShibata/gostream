@@ -10,15 +10,18 @@ files. You report findings.
 ## Background
 - `Stream[T]` wraps a `streamImpl[T]`. `seqStream` (seq_stream.go) is built on `iter.Seq` and must never start
   goroutines. `genericStream` (generic.go) is a pipeline of stages connected by channels:
-  `prevReq/prevData` → `nextReq/nextData`, carrying `orderedData[T]{order, data}`.
-- A standard stage (built with `newGenericStream`) runs `parallelCount` worker goroutines. `close()` counts down
-  `closeCount`, and the last worker closes `nextData` and `prevReq` and drains `nextReq` via `discard`. Terminal ops
-  use `terminalOp*` and `terminalClose()` (counting down `terminalCloseCount`, then closing `nextReq`). A standard
-  stage's `upstreamDone` (closed by the first worker that sees upstream exhausted) wakes sibling workers that a
-  single-requester downstream stage (`Limit`, `Sequential`, `Distinct`, `Concat`) would never send a request to.
-- Custom stages (`mapImpl`, `mapMultiImpl`, `flatMapImpl`, `Concat`, and the source in `newSource`) have no
-  `upstreamDone` and run their own close protocol. In `mapImpl`, the worker that brings the in-flight count to zero
-  closes `nextData`, and idle workers keep absorbing requests until downstream closes `nextReq`.
+  `prevReq` → `nextReq/nextData`. Elements travel in chunks: a request (`chan int`) carries the number of elements
+  wanted, and is answered by exactly one non-empty `[]orderedData[T]{order, data}` chunk (in encounter order) or by
+  closing the data channel. A received chunk belongs to the receiver. `chunkSizer` adapts request sizes to the time
+  spent in user callbacks.
+- A standard stage (built with `newGenericStream` / `newStage`) runs `parallelCount` workers in `serve` (usually via
+  `transform`). Workers receive requests with a plain `range` over `nextReq` and count requests in flight under
+  `gs.lock`; when the stage is exhausted and nothing is in flight, `finish()` closes `nextData` and `prevReq`. Idle
+  workers absorb requests until downstream closes `nextReq`; the last worker to exit (`closeCount`) also calls
+  `finish()`. Terminal ops use `terminalOp*` and `terminalClose()` (counting down `terminalCloseCount`, then closing
+  `nextReq`).
+- Custom stages (`mapMultiImpl`, `flatMapImpl`, `Concat`, and the source in `newSource`) are single goroutines with
+  their own close protocol.
 - Short-circuit / order-sensitive stages (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) use `parallelCount = 1` and
   see arrival order. `ToSlice` / `FindFirst` use `orderedData.order`.
 - Ops call `markConsumed()` (terminal ops `startTerminal()`, which sets `terminalCloseCount = parallelCount`).

@@ -224,7 +224,7 @@ Notes on parallel streams:
 - A parallel `FindFirst` stops as soon as the first element arrives if no
   element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,
   `Sequential` since `Parallel()`). In that case `FindFirst` and `FindAny`
-  request one element at a time, so their mappers do not run concurrently.
+  keep a single request in flight, so their mappers do not run concurrently.
   After a `Filter`, `Distinct`, `Limit`, ... it cannot know which element
   comes first until it has seen all of them, so it
   consumes the whole stream: use `FindAny` when any element will do, and
@@ -235,9 +235,17 @@ Notes on parallel streams:
   input of `Concat` or a sequential stream returned by a `FlatMap` mapper.
   Put a selective `Filter` on an infinite stream after `Parallel()`:
   `Iterate(...).Filter(rare).Parallel().AnyMatch(...)` may never return.
-- A sequential `FlatMap` reads a parallel stream returned by its mapper one
-  element at a time, in encounter order, as Java does. The inner stream may
-  be infinite, but its stages then do not run concurrently.
+- A sequential `FlatMap` reads a parallel stream returned by its mapper with
+  a single request in flight, in encounter order, as Java does. The inner
+  stream may be infinite, but its stages then do not run concurrently.
+- The goroutines of a parallel pipeline hand elements over in chunks, whose
+  size adapts to the time the functions passed to it take (from 1 element
+  for expensive functions up to 1024 for cheap ones). Parallel pays off when
+  each element costs about a hundred nanoseconds or more (see
+  `BenchmarkHeavyMap`). `MapMulti` and `FlatMap` still read their input one
+  element at a time.
+  As in Java, a short-circuiting operation may evaluate elements beyond the
+  ones it needs.
 - `Limit`, `Skip`, `TakeWhile` and `DropWhile` after `Parallel()` operate on
   the order in which elements *arrive*, like Java's unordered streams.
 - A parallel stream can be consumed only once. A second operation panics with

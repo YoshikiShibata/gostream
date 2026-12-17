@@ -66,14 +66,14 @@ func labeledStacks(t *testing.T, value string) string {
 // exactly the given order, one element per request. It makes encounter
 // order bugs reproducible without depending on goroutine scheduling.
 func fakeStream(ods ...orderedData[int]) Stream[int] {
-	nextReq := make(chan struct{}, 1)
-	nextData := make(chan orderedData[int], 2)
+	nextReq := make(chan int, 1)
+	nextData := make(chan []orderedData[int], 2)
 	go func() {
 		for _, od := range ods {
 			if _, ok := <-nextReq; !ok {
 				break
 			}
-			nextData <- od
+			nextData <- []orderedData[int]{od}
 		}
 		close(nextData)
 		for range nextReq {
@@ -561,6 +561,81 @@ func TestParallel_SourceEvaluatesOnlyRequestedElements(t *testing.T) {
 			got := Generate(func() int { return <-c }).Parallel().Limit(1).ToSlice()
 			if !slices.Equal(got, []int{1}) {
 				t.Errorf("got %v, want [1]", got)
+			}
+		})
+	})
+
+	// A single requester that short-circuits requests one element at a
+	// time even after cheap elements, which make chunks grow elsewhere.
+	t.Run("TakeWhile with a supplier that blocks", func(t *testing.T) {
+		c := make(chan int, 3)
+		c <- 1
+		c <- 2
+		c <- 3
+		defer close(c)
+		assertNoLeak(t, func() {
+			got := Generate(func() int { return <-c }).Parallel().
+				TakeWhile(func(v int) bool { return v < 3 }).ToSlice()
+			if !slices.Equal(got, []int{1, 2}) {
+				t.Errorf("got %v, want [1 2]", got)
+			}
+		})
+	})
+
+	t.Run("TakeWhile with a panic on an element not needed", func(t *testing.T) {
+		got := Of(1, 2, 3, 4).Map(func(v int) int {
+			if v == 4 {
+				panic("element 4 was not needed")
+			}
+			return v
+		}).Parallel().TakeWhile(func(v int) bool { return v < 3 }).ToSlice()
+		if !slices.Equal(got, []int{1, 2}) {
+			t.Fatalf("got %v, want [1 2]", got)
+		}
+	})
+
+	// MapMulti and FlatMap emit several elements per upstream element, so
+	// the number of elements requested from them says nothing about the
+	// number of upstream elements needed.
+	fourTimes := map[string]func(Stream[int]) Stream[int]{
+		"MapMulti": func(s Stream[int]) Stream[int] {
+			return s.MapMulti(func(v int, emit func(int)) {
+				for range 4 {
+					emit(v)
+				}
+			})
+		},
+		"FlatMap": func(s Stream[int]) Stream[int] {
+			return s.FlatMap(func(v int) Stream[int] { return Of(v, v, v, v) })
+		},
+	}
+	for name, op := range fourTimes {
+		t.Run(name+" with a supplier that blocks", func(t *testing.T) {
+			c := make(chan int, 2)
+			c <- 1
+			c <- 2
+			defer close(c)
+			assertNoLeak(t, func() {
+				got := op(Generate(func() int { return <-c }).Parallel()).Limit(8).ToSlice()
+				if want := []int{1, 1, 1, 1, 2, 2, 2, 2}; !slices.Equal(got, want) {
+					t.Errorf("got %v, want %v", got, want)
+				}
+			})
+		})
+	}
+
+	t.Run("parallel inner stream of a sequential FlatMap", func(t *testing.T) {
+		c := make(chan int, 3)
+		c <- 1
+		c <- 2
+		c <- 3
+		defer close(c)
+		assertNoLeak(t, func() {
+			got := Of(0).FlatMap(func(int) Stream[int] {
+				return Generate(func() int { return <-c }).Parallel()
+			}).Limit(3).ToSlice()
+			if !slices.Equal(got, []int{1, 2, 3}) {
+				t.Errorf("got %v, want [1 2 3]", got)
 			}
 		})
 	})

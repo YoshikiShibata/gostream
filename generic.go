@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/YoshikiShibata/gostream/function"
 )
@@ -19,18 +20,35 @@ type orderedData[T any] struct {
 }
 
 // genericStream is the channel-based stream implementation used after
-// Parallel(). Each stage runs parallelCount workers. A worker waits for a
-// request from downstream (nextReq), requests an element from upstream
-// (prevReq), receives it (prevData) and sends its result downstream
-// (nextData). When the last worker of a stage finishes, close() closes
-// nextData and prevReq, which tells the upstream stage to finish as well.
-// A terminal operation closes nextReq via terminalClose() when done, which
-// finishes the last stage and, through it, the whole pipeline.
+// Parallel(). Each stage runs parallelCount workers (see serve). A worker
+// waits for a request from downstream (nextReq), requests a chunk of
+// elements from upstream (prevReq), receives it and sends its result
+// downstream (nextData). When the stage has no more elements, finish()
+// closes nextData and prevReq, which tells the upstream stage to finish as
+// well. A terminal operation closes nextReq via terminalClose() when done,
+// which ends the workers of the last stage and, through them, the whole
+// pipeline.
+//
+// Elements travel in chunks ([]orderedData[T]): a hand-off between two
+// goroutines costs hundreds of nanoseconds, far more than a cheap callback.
+// A request carries the number of elements wanted, at least 1, and is
+// answered by exactly one non-empty chunk, which may be smaller or larger,
+// or by closing the data channel when there are no more elements. The
+// elements of a chunk are in encounter order. A chunk belongs to its
+// receiver, which may modify it.
 type genericStream[T any] struct {
 	lock sync.Mutex
 
-	// closed reports that the workers of this stage have finished.
+	// closed reports that finish() has closed nextData and prevReq.
 	closed bool
+
+	// inFlight is the number of requests that the workers of this stage
+	// are serving. exhausted reports that this stage has no more elements:
+	// a worker found upstream exhausted, the pipeline stopped, or the stage
+	// is done (Limit). The stage finishes when it is exhausted and no
+	// request is in flight.
+	inFlight  int
+	exhausted bool
 
 	// consumed reports that an intermediate or terminal operation (or
 	// Close) has been applied to this stage. A stage can be consumed
@@ -47,24 +65,20 @@ type genericStream[T any] struct {
 	gapless bool
 
 	// closeCount is the number of workers of this stage that have not
-	// finished yet. terminalCloseCount is the number of goroutines of
+	// exited yet. terminalCloseCount is the number of goroutines of
 	// the terminal operation that have not finished yet; it is set by
 	// startTerminal.
 	closeCount         int
 	terminalCloseCount int
 
-	prevReq  chan struct{}
-	prevData chan orderedData[T]
+	// terminalCount is the number of goroutines of the terminal operation,
+	// set by startTerminal.
+	terminalCount int
 
-	// upstreamDone is closed by the first worker of this stage that finds
-	// upstream exhausted. It wakes the sibling workers waiting for a
-	// request in getNextReq: a downstream stage with a single requester
-	// (Limit, Sequential, Distinct, ...) may never send them one.
-	upstreamDone     chan struct{}
-	upstreamDoneOnce sync.Once
+	prevReq chan int
 
-	nextReq  chan struct{}
-	nextData chan orderedData[T]
+	nextReq  chan int
+	nextData chan []orderedData[T]
 
 	// fail records the first panic raised by a user callback in any
 	// goroutine of the pipeline, and tells producers to stop early. Stages
@@ -157,20 +171,66 @@ var (
 	goMaxProcs = runtime.GOMAXPROCS(-1)
 )
 
+const (
+	// maxChunkSize bounds the number of elements requested at once. It
+	// also bounds how many elements a short-circuiting operation may
+	// evaluate beyond the ones it needs, per worker.
+	maxChunkSize = 1024
+
+	// chunkWork is the time that a worker aims to spend running user
+	// callbacks on one chunk. It is much longer than a hand-off, so that
+	// hand-offs cost little, and short enough that a small stream of
+	// expensive elements is still spread over all workers.
+	chunkWork = 20 * time.Microsecond
+)
+
+// chunkSizer chooses the size of the chunks that a worker requests, from the
+// time its callbacks took on earlier chunks. It starts at one element, so
+// that the first request evaluates no more than a sequential stream would,
+// and at most doubles per chunk.
+type chunkSizer struct {
+	n int
+}
+
+func (cs *chunkSizer) next() int {
+	return max(cs.n, 1)
+}
+
+// observe records that the callbacks took elapsed on a chunk of n elements.
+func (cs *chunkSizer) observe(n int, elapsed time.Duration) {
+	limit := min(2*cs.next(), maxChunkSize)
+	if elapsed <= 0 {
+		cs.n = limit
+		return
+	}
+	want := int64(n) * int64(chunkWork) / int64(elapsed)
+	cs.n = int(max(1, min(want, int64(limit))))
+}
+
+// timed calls f and returns how long it took.
+func timed(f func()) time.Duration {
+	start := time.Now()
+	f()
+	return time.Since(start)
+}
+
 func newGenericStream[T any](gs *genericStream[T]) *genericStream[T] {
-	return &genericStream[T]{
+	return newStage[T](gs)
+}
+
+// newStage returns a stage with elements of type R that reads gs.
+func newStage[R, T any](gs *genericStream[T]) *genericStream[R] {
+	return &genericStream[R]{
 		parallel:      gs.parallel,
 		parallelCount: gs.parallelCount,
 		gapless:       gs.gapless,
 
 		closeCount: gs.parallelCount,
 
-		prevReq:      gs.nextReq,
-		prevData:     gs.nextData,
-		upstreamDone: make(chan struct{}),
+		prevReq: gs.nextReq,
 
-		nextReq:  make(chan struct{}, gs.parallelCount),
-		nextData: make(chan orderedData[T], gs.parallelCount*2),
+		nextReq:  make(chan int, gs.parallelCount),
+		nextData: make(chan []orderedData[R], gs.parallelCount*2),
 
 		fail: gs.failure(),
 	}
@@ -185,24 +245,6 @@ func (gs *genericStream[T]) failure() *pipelineFailure {
 		gs.fail = newPipelineFailure()
 	}
 	return gs.fail
-}
-
-// recoverWorker is deferred by every worker of a standard stage. It
-// records a panic of a user callback and wakes the sibling workers, which
-// then finish as if upstream were exhausted. The worker's deferred close()
-// still runs, so the stage finishes normally.
-func (gs *genericStream[T]) recoverWorker() {
-	if r := recover(); r != nil {
-		gs.failure().record(r)
-		gs.wakeSiblings()
-	}
-}
-
-// wakeSiblings closes upstreamDone, if this stage has one.
-func (gs *genericStream[T]) wakeSiblings() {
-	if gs.upstreamDone != nil {
-		gs.upstreamDoneOnce.Do(func() { close(gs.upstreamDone) })
-	}
 }
 
 const consumedMessage = "stream has already been operated upon or closed"
@@ -248,32 +290,87 @@ func (gs *genericStream[T]) startTerminalN(n int) {
 	}
 	gs.consumed = true
 	gs.terminalCloseCount = n
+	gs.terminalCount = n
 }
 
-func (gs *genericStream[T]) discard(c <-chan struct{}) {
-	go func() {
-		for range c {
+// serve runs one worker of the stage. For each request from downstream, it
+// calls handle with the number of elements wanted. handle answers the request
+// by sending one chunk downstream, or by sending nothing; it returns false
+// when the stage has no more elements: upstream is exhausted, the pipeline
+// must stop, or the stage is done (Limit, TakeWhile). It may send nothing
+// only when it returns false. A panic in handle is recorded and treated as
+// if it had returned false.
+//
+// Workers wait for requests with a plain receive on nextReq: a select on an
+// additional channel makes every hand-off much slower. Instead of waking idle
+// workers when the stage has no more elements, the worker that brings the
+// in-flight count to zero closes nextData, which answers every pending
+// request (including those of a single requester such as Limit) with "no
+// more elements". Idle workers keep absorbing requests until downstream
+// closes nextReq, and then exit. The last worker to exit finishes the stage if
+// it has not finished yet: downstream may finish early, and then upstream
+// must stop too.
+func (gs *genericStream[T]) serve(handle func(n int) bool) {
+	defer gs.exitWorker()
+
+	for n := range gs.nextReq {
+		if !gs.beginRequest() {
+			continue // nextData is, or will soon be, closed
 		}
-	}()
+		gs.endRequest(gs.handle(handle, n))
+	}
 }
 
-func (gs *genericStream[T]) close() {
+// handle calls h, recording a panic. more is false after a panic.
+func (gs *genericStream[T]) handle(h func(n int) bool, n int) (more bool) {
+	defer gs.failure().recoverPanic()
+	return h(n)
+}
+
+func (gs *genericStream[T]) beginRequest() bool {
 	gs.lock.Lock()
 	defer gs.lock.Unlock()
 
+	if gs.exhausted {
+		return false
+	}
+	gs.inFlight++
+	return true
+}
+
+func (gs *genericStream[T]) endRequest(more bool) {
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+
+	gs.inFlight--
+	if !more {
+		gs.exhausted = true
+	}
+	if gs.exhausted && gs.inFlight == 0 {
+		gs.finish()
+	}
+}
+
+func (gs *genericStream[T]) exitWorker() {
+	gs.lock.Lock()
+	defer gs.lock.Unlock()
+
+	gs.closeCount--
+	if gs.closeCount == 0 {
+		gs.finish()
+	}
+}
+
+// finish closes nextData and stops upstream. It must be called with lock
+// held, when no request is in flight: only a request in flight sends on
+// nextData or prevReq.
+func (gs *genericStream[T]) finish() {
 	if gs.closed {
 		return
 	}
-
-	gs.closeCount--
-	if gs.closeCount > 0 {
-		return
-	}
-
+	gs.closed = true
 	close(gs.nextData)
 	close(gs.prevReq)
-	gs.discard(gs.nextReq)
-	gs.closed = true
 }
 
 func (gs *genericStream[T]) terminalClose() {
@@ -292,76 +389,103 @@ func (gs *genericStream[T]) terminalClose() {
 	close(gs.nextReq)
 }
 
-// getNextReq waits for a request from downstream. It returns false when
-// downstream has finished (nextReq is closed) or upstream is exhausted.
-//
-// Returning false with a request still pending is safe: upstream only
-// produces an element for a pending getPrevData, so no element is in
-// flight once upstream is exhausted, and the last worker of this stage
-// closes nextData, which answers every pending request with "no more
-// elements".
-func (gs *genericStream[T]) getNextReq() bool {
-	select {
-	case _, ok := <-gs.nextReq:
-		return ok
-	case <-gs.upstreamDone: // nil (never ready) for stages without one
-		return false
+// pull requests a chunk of about n elements from upstream, whose chunks
+// arrive on in, and waits for it. It returns false when upstream is
+// exhausted or the pipeline must stop early (see shouldStop).
+func pull[T, R any](gs *genericStream[R], in <-chan []orderedData[T], n int) ([]orderedData[T], bool) {
+	if gs.fail.shouldStop() {
+		return nil, false
 	}
+	gs.prevReq <- n
+	c, ok := <-in
+	return c, ok
 }
 
-// getPrevData requests one element from upstream and waits for it. It
-// returns false when upstream is exhausted or the pipeline must stop early
-// (see shouldStop), after waking the sibling workers through upstreamDone.
-func (gs *genericStream[T]) getPrevData() (orderedData[T], bool) {
-	if gs.fail.shouldStop() {
-		gs.wakeSiblings()
-		return orderedData[T]{}, false
-	}
-	gs.prevReq <- struct{}{}
-	data, ok := <-gs.prevData
-	if !ok {
-		gs.wakeSiblings()
-	}
-	return data, ok
+// transform runs one worker of stage gs, which reads the chunks of upstream
+// from in. For each request, it pulls chunks and applies f to them until f
+// returns a non-empty chunk, which it sends downstream. Each pull asks for
+// no more elements than downstream did, and for fewer if f is expensive.
+func transform[T, R any](
+	gs *genericStream[R],
+	in <-chan []orderedData[T],
+	f func(c []orderedData[T]) []orderedData[R],
+) {
+	var size chunkSizer
+	gs.serve(func(n int) bool {
+		for {
+			c, ok := pull(gs, in, min(n, size.next()))
+			if !ok {
+				return false
+			}
+			var out []orderedData[R]
+			size.observe(len(c), timed(func() { out = f(c) }))
+			if len(out) > 0 {
+				gs.nextData <- out
+				return true
+			}
+		}
+	})
 }
 
 func (gs *genericStream[T]) terminalOp(op function.Consumer[T]) {
-	defer gs.terminalClose()
-	defer gs.failure().recoverPanic()
-
-	gs.nextReq <- struct{}{}
-	for od := range gs.nextData {
+	gs.terminalLoop(maxChunkSize, func(od orderedData[T]) bool {
 		op(od.data)
-		gs.nextReq <- struct{}{}
-	}
+		return true
+	})
 }
 
 func (gs *genericStream[T]) terminalOpOrderedData(
 	op function.Consumer[orderedData[T]]) {
-	defer gs.terminalClose()
-	defer gs.failure().recoverPanic()
-
-	gs.nextReq <- struct{}{}
-	for od := range gs.nextData {
+	gs.terminalLoop(maxChunkSize, func(od orderedData[T]) bool {
 		op(od)
-		gs.nextReq <- struct{}{}
-	}
+		return true
+	})
 }
 
 // terminalOpMatchOrdered is terminalOpMatch for an operation that needs
 // the encounter order of each element. match returns false once the result
 // is known, which stops the whole pipeline.
+//
+// A short-circuiting operation that runs a single goroutine requests one
+// element at a time: it has the only request in flight, so the pipeline
+// evaluates no element that it does not need. A source may block on the
+// next element (Generate reading a channel) or panic on it. With more
+// goroutines, the requests in flight already evaluate elements ahead, and
+// chunks only evaluate more of them.
 func (gs *genericStream[T]) terminalOpMatchOrdered(match func(od orderedData[T]) bool) {
+	maxSize := maxChunkSize
+	if gs.terminalCount == 1 {
+		maxSize = 1
+	}
+	gs.terminalLoop(maxSize, match)
+}
+
+// terminalLoop requests chunks of at most maxSize elements and calls match
+// for each element until it returns false, which stops the whole pipeline.
+func (gs *genericStream[T]) terminalLoop(maxSize int, match func(od orderedData[T]) bool) {
 	defer gs.terminalClose()
 	defer gs.failure().recoverPanic()
 
-	gs.nextReq <- struct{}{}
-	for od := range gs.nextData {
-		if !match(od) {
-			gs.failure().stop()
-			break
+	var size chunkSizer
+	for {
+		gs.nextReq <- min(maxSize, size.next())
+		c, ok := <-gs.nextData
+		if !ok {
+			return
 		}
-		gs.nextReq <- struct{}{}
+		done := false
+		size.observe(len(c), timed(func() {
+			for _, od := range c {
+				if !match(od) {
+					done = true
+					return
+				}
+			}
+		}))
+		if done {
+			gs.failure().stop()
+			return
+		}
 	}
 }
 
@@ -372,9 +496,9 @@ func (gs *genericStream[T]) terminalOpMatch(match func(t T) bool) {
 }
 
 // forEachOrdered calls yield for each element in encounter order until it
-// returns false, on the caller's goroutine. It keeps a single request in
-// flight, so every stage handles one element at a time and elements arrive
-// in encounter order, even after a Filter. When yield returns false, the
+// returns false, on the caller's goroutine. It keeps a single request of one
+// element in flight, so every stage handles one element at a time and
+// elements arrive in encounter order, even after a Filter. When yield returns false, the
 // pipeline stops as after a short-circuit. A panic in the pipeline or in
 // yield is re-raised once the pipeline has finished.
 func (gs *genericStream[T]) forEachOrdered(yield func(T) bool) {
@@ -404,12 +528,12 @@ func (gs *genericStream[T]) Parallel() streamImpl[T] {
 	newGS.parallel = true
 	newGS.parallelCount = goMaxProcs
 	newGS.closeCount = goMaxProcs
-	newGS.nextReq = make(chan struct{}, goMaxProcs)
-	newGS.nextData = make(chan orderedData[T], goMaxProcs*2)
+	newGS.nextReq = make(chan int, goMaxProcs)
+	newGS.nextData = make(chan []orderedData[T], goMaxProcs*2)
 
 	parallelCount := newGS.parallelCount
 	for range parallelCount {
-		go newGS.drain()
+		go newGS.drain(gs.nextData)
 	}
 
 	return newGS
@@ -426,10 +550,10 @@ func (gs *genericStream[T]) Sequential() streamImpl[T] {
 	newGS.parallel = false
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
-	newGS.nextReq = make(chan struct{}, 1)
-	newGS.nextData = make(chan orderedData[T], 2)
+	newGS.nextReq = make(chan int, 1)
+	newGS.nextData = make(chan []orderedData[T], 2)
 
-	go newGS.drain()
+	go newGS.drain(gs.nextData)
 
 	return newGS
 }
@@ -438,17 +562,16 @@ func (gs *genericStream[T]) IsParallel() bool {
 	return gs.parallel
 }
 
-func (gs *genericStream[T]) drain() {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	for gs.getNextReq() {
-		data, ok := gs.getPrevData()
-		if !ok {
-			return
+// drain passes chunks through unchanged, asking upstream for as many
+// elements as downstream asked for.
+func (gs *genericStream[T]) drain(in <-chan []orderedData[T]) {
+	gs.serve(func(n int) bool {
+		c, ok := pull(gs, in, n)
+		if ok {
+			gs.nextData <- c
 		}
-		gs.nextData <- data
-	}
+		return ok
+	})
 }
 
 func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T] {
@@ -459,29 +582,17 @@ func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T
 
 	parallelCount := gs.parallelCount
 	for range parallelCount {
-		go newGS.filter(predicate)
+		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+			kept := c[:0]
+			for _, od := range c {
+				if predicate(od.data) {
+					kept = append(kept, od)
+				}
+			}
+			return kept
+		})
 	}
 	return newGS
-}
-
-func (gs *genericStream[T]) filter(predicate function.Predicate[T]) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	for gs.getNextReq() {
-		od, ok := gs.getPrevData()
-		if !ok {
-			return
-		}
-
-		for !predicate(od.data) {
-			od, ok = gs.getPrevData()
-			if !ok {
-				return
-			}
-		}
-		gs.nextData <- od
-	}
 }
 
 // Close cancels the pipeline if no operation has been applied to this
@@ -565,24 +676,15 @@ func (gs *genericStream[T]) Peek(action function.Consumer[T]) streamImpl[T] {
 
 	parallelCount := gs.parallelCount
 	for range parallelCount {
-		go newGS.peek(action)
+		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+			for _, od := range c {
+				action(od.data)
+			}
+			return c
+		})
 	}
 
 	return newGS
-}
-
-func (gs *genericStream[T]) peek(action function.Consumer[T]) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	for gs.getNextReq() {
-		od, ok := gs.getPrevData()
-		if !ok {
-			return
-		}
-		action(od.data)
-		gs.nextData <- od
-	}
 }
 
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
@@ -600,30 +702,27 @@ func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 	// number of elements.
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
-	go newGS.limit(maxSize)
+	go newGS.limit(gs.nextData, maxSize)
 	return newGS
 }
 
-func (gs *genericStream[T]) limit(maxSize int) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	if maxSize == 0 {
-		return
-	}
-
-	count := maxSize
-	for gs.getNextReq() {
-		data, ok := gs.getPrevData()
+// limit asks upstream for no more elements than are still needed, but
+// upstream may send more: a chunk is cut to the remaining count.
+func (gs *genericStream[T]) limit(in <-chan []orderedData[T], maxSize int) {
+	remaining := maxSize
+	gs.serve(func(n int) bool {
+		if remaining == 0 {
+			return false
+		}
+		c, ok := pull(gs, in, min(n, remaining))
 		if !ok {
-			return
+			return false
 		}
-		gs.nextData <- data
-		count--
-		if count == 0 {
-			return
-		}
-	}
+		c = c[:min(len(c), remaining)]
+		remaining -= len(c)
+		gs.nextData <- c
+		return remaining > 0
+	})
 }
 
 func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
@@ -641,30 +740,13 @@ func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
 
-	go newGS.skip(n)
+	toSkip := n
+	go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+		skipped := min(toSkip, len(c))
+		toSkip -= skipped
+		return c[skipped:]
+	})
 	return newGS
-}
-
-func (gs *genericStream[T]) skip(n int) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	for gs.getNextReq() {
-		// Skip n elements
-		for n > 0 {
-			_, ok := gs.getPrevData()
-			if !ok {
-				return
-			}
-			n--
-		}
-
-		data, ok := gs.getPrevData()
-		if !ok {
-			return
-		}
-		gs.nextData <- data
-	}
 }
 
 func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImpl[T] {
@@ -678,24 +760,34 @@ func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImp
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
 
-	go newGS.takeWhile(predicate)
+	go newGS.takeWhile(gs.nextData, predicate)
 	return newGS
 }
 
-func (gs *genericStream[T]) takeWhile(predicate function.Predicate[T]) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
-	for gs.getNextReq() {
-		data, ok := gs.getPrevData()
+// takeWhile requests one element at a time, as a sequential stream would
+// evaluate them: as the only requester of upstream, it must not make upstream
+// evaluate elements after the one that ends the stream (see
+// terminalOpMatchOrdered). Upstream may still send a larger chunk (MapMulti,
+// FlatMap): at the first element that does not match, it sends the elements
+// before it, if any, and finishes.
+func (gs *genericStream[T]) takeWhile(in <-chan []orderedData[T], predicate function.Predicate[T]) {
+	gs.serve(func(int) bool {
+		c, ok := pull(gs, in, 1)
 		if !ok {
-			return
+			return false
 		}
-		if !predicate(data.data) {
-			return
+		taken := len(c)
+		for i, od := range c {
+			if !predicate(od.data) {
+				taken = i
+				break
+			}
 		}
-		gs.nextData <- data
-	}
+		if taken > 0 {
+			gs.nextData <- c[:taken]
+		}
+		return taken == len(c)
+	})
 }
 
 func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImpl[T] {
@@ -709,29 +801,20 @@ func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImp
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
 
-	go newGS.dropWhile(predicate)
-	return newGS
-}
-
-func (gs *genericStream[T]) dropWhile(predicate function.Predicate[T]) {
-	defer gs.close()
-	defer gs.recoverWorker()
-
 	dropping := true
-	for gs.getNextReq() {
-		for {
-			data, ok := gs.getPrevData()
-			if !ok {
-				return
-			}
-			if dropping && predicate(data.data) {
-				continue
-			}
-			dropping = false
-			gs.nextData <- data
-			break
+	go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+		if !dropping {
+			return c
 		}
-	}
+		for i, od := range c {
+			if !predicate(od.data) {
+				dropping = false
+				return c[i:]
+			}
+		}
+		return nil
+	})
+	return newGS
 }
 
 func (gs *genericStream[T]) ToSlice() []T {
