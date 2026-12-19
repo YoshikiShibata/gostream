@@ -219,7 +219,11 @@ Notes on parallel streams:
   `Collect` and the collectors) give the same result as a sequential stream
   for any associative function, such as string concatenation: they combine
   the elements in encounter order. To do so, they hold every element in
-  memory before combining them, as `ToSlice` does. `Min` and `Max` return
+  memory before combining them, as `ToSlice` does. `Reduce`,
+  `ReduceToOptional` and `ReduceWith` then combine the partial results in a
+  balanced tree, each level in parallel (`Reduce` and `ReduceToOptional`
+  also reduce each chunk in a balanced tree). This matters when combining
+  costs more as the values grow, as `big.Int` multiplication does. `Min` and `Max` return
   the first of several equal elements.
 - A parallel `FindFirst` stops as soon as the first element arrives if no
   element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,

@@ -564,11 +564,7 @@ func reduceWithImpl[T, U any](
 	if len(partials) == 0 {
 		return identity
 	}
-	result := partials[0]
-	for _, partial := range partials[1:] {
-		result = combiner(result, partial)
-	}
-	return result
+	return combineTree(partials, combiner)
 }
 
 // collectImpl performs mutable reduction on impl into a value of type R.
@@ -600,6 +596,10 @@ func collectImpl[T, R any](
 	if len(containers) == 0 {
 		return supplier()
 	}
+	// combiner merges its second argument into its first, so its cost
+	// usually grows with the second one only. A left fold then moves each
+	// element once, whereas a balanced tree (combineTree) would move half of
+	// them again at every level.
 	for _, container := range containers[1:] {
 		combiner(containers[0], container)
 	}

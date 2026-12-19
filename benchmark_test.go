@@ -4,6 +4,7 @@ package gostream
 
 import (
 	"fmt"
+	"math/big"
 	"math/rand"
 	"strconv"
 	"testing"
@@ -723,3 +724,74 @@ func BenchmarkFileLines_FindFirst(b *testing.B) {
 //
 // FilterCount (reading the whole file) is about 14x faster. FindFirst is
 // dominated by opening and closing the file, so the gain is small.
+
+// The factorial benchmarks compare a sequential and a parallel reduction of
+// big.Int values, and a plain divide-and-conquer product as a baseline. The
+// reductions are the Go version of this Java code:
+//
+//	LongStream.rangeClosed(1, upTo)
+//	    .mapToObj(BigInteger::valueOf)
+//	    .reduce(BigInteger.ONE, BigInteger::multiply);
+
+// bigMultiply returns a new value: it must not modify a, which may be the
+// identity shared by several chunks after Parallel().
+func bigMultiply(a, b *big.Int) *big.Int { return new(big.Int).Mul(a, b) }
+
+func factorialSeq(upTo int64) *big.Int {
+	return RangeClosed(int64(1), upTo).
+		Map(big.NewInt).
+		Reduce(big.NewInt(1), bigMultiply)
+}
+
+func factorialPar(upTo int64) *big.Int {
+	return RangeClosed(int64(1), upTo).
+		Parallel().
+		Map(big.NewInt).
+		Reduce(big.NewInt(1), bigMultiply)
+}
+
+// factorialTree multiplies 1..upTo sequentially in divide-and-conquer order,
+// without a stream. Multiplying operands of similar size costs far less than
+// multiplying an ever-growing product by small numbers, as factorialSeq does.
+func factorialTree(upTo int64) *big.Int {
+	if upTo < 1 {
+		return big.NewInt(1)
+	}
+	return productRange(1, upTo)
+}
+
+// productRange returns lo * (lo+1) * ... * hi, for lo <= hi.
+func productRange(lo, hi int64) *big.Int {
+	if hi-lo < 16 {
+		p := big.NewInt(lo)
+		var x big.Int
+		for i := lo + 1; i <= hi; i++ {
+			p.Mul(p, x.SetInt64(i))
+		}
+		return p
+	}
+	mid := lo + (hi-lo)/2
+	return new(big.Int).Mul(productRange(lo, mid), productRange(mid+1, hi))
+}
+
+var factorialSink *big.Int
+
+func BenchmarkFactorial(b *testing.B) {
+	for _, n := range []int64{100, 1000, 10000, 50000} {
+		b.Run(fmt.Sprintf("seq/n=%d", n), func(b *testing.B) {
+			for b.Loop() {
+				factorialSink = factorialSeq(n)
+			}
+		})
+		b.Run(fmt.Sprintf("par/n=%d", n), func(b *testing.B) {
+			for b.Loop() {
+				factorialSink = factorialPar(n)
+			}
+		})
+		b.Run(fmt.Sprintf("tree/n=%d", n), func(b *testing.B) {
+			for b.Loop() {
+				factorialSink = factorialTree(n)
+			}
+		})
+	}
+}

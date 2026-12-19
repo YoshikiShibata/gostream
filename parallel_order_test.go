@@ -97,3 +97,68 @@ func TestParallel_MinMaxReturnTheFirstOfEqualElements(t *testing.T) {
 		t.Fatal("sanity check")
 	}
 }
+
+// combineTree may bracket the partials in any way, but must keep them in
+// encounter order, whatever their number.
+func TestCombineTree_KeepsEncounterOrder(t *testing.T) {
+	for n := 1; n <= 17; n++ {
+		partials := make([]string, n)
+		for i := range n {
+			partials[i] = strconv.Itoa(i) + ","
+		}
+		want := strings.Join(partials, "")
+		if got := combineTree(partials, func(a, b string) string { return a + b }); got != want {
+			t.Errorf("n=%d: got %q, want %q", n, got, want)
+		}
+	}
+}
+
+// A panic in a combine that runs on a goroutine of combineTree reaches the
+// caller.
+func TestCombineTree_PanicReachesCaller(t *testing.T) {
+	defer func() {
+		if r := recover(); r != "boom" {
+			t.Errorf("recovered %v, want boom", r)
+		}
+	}()
+	partials := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	combineTree(partials, func(a, b int) int {
+		if a == 3 {
+			panic("boom")
+		}
+		return a + b
+	})
+	t.Error("combineTree did not panic")
+}
+
+// reduceTree may bracket the values in any way, but must keep them in
+// encounter order, whatever their number.
+func TestReduceTree_KeepsEncounterOrder(t *testing.T) {
+	for n := 1; n <= 4*reduceTreeLeaf+3; n++ {
+		values := make([]string, n)
+		for i := range n {
+			values[i] = strconv.Itoa(i) + ","
+		}
+		want := strings.Join(values, "")
+		if got := reduceTree(values, func(a, b string) string { return a + b }); got != want {
+			t.Errorf("n=%d: got %q, want %q", n, got, want)
+		}
+	}
+}
+
+// Reduce combines big.Int factorials in a balanced tree after Parallel(); the
+// result must equal a sequential left fold and a plain divide-and-conquer.
+func TestFactorialImplementationsAgree(t *testing.T) {
+	for _, n := range []int64{0, 1, 20, 1000, 10000} {
+		want := factorialSeq(n)
+		if got := factorialPar(n); got.Cmp(want) != 0 {
+			t.Fatalf("factorial(%d): parallel and sequential results differ", n)
+		}
+		if got := factorialTree(n); got.Cmp(want) != 0 {
+			t.Fatalf("factorial(%d): tree and sequential results differ", n)
+		}
+	}
+	if got := factorialSeq(20); got.String() != "2432902008176640000" {
+		t.Fatalf("factorial(20) = %s, want 2432902008176640000", got)
+	}
+}

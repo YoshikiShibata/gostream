@@ -213,7 +213,8 @@ func (s Stream[T]) MapMulti[R any](mapper func(t T, emit func(R))) Stream[R] {
 // accumulator and combiner must be associative, but not necessarily
 // commutative, and combiner(identity, u) must equal u. A parallel stream
 // combines the partial results in encounter order, and does not call
-// combiner if it reduces a single chunk.
+// combiner if it reduces a single chunk. As in Java, it may call combiner
+// concurrently on different goroutines, with different partial results.
 func (s Stream[T]) ReduceWith[U any](
 	identity U,
 	accumulator function.BiFunction[U, T, U],
