@@ -35,17 +35,21 @@ paths:
 - Validate arguments before `gs.markConsumed()`: `Close()` does nothing on a consumed stage, so a panic after it leaks
   the pipeline.
 - Each intermediate op then calls `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
-  (`for range newGS.parallelCount { go transform(newGS, gs.nextData, f) }`). An op that may return the receiver itself (e.g.
+  (`for range newGS.parallelCount { go transform(newGS, gs, f) }`). An op that may return the receiver itself (e.g.
   `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
 - Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run
   exactly `parallelCount` goroutines that each call a `terminalOp*` helper (which calls `terminalClose()` once).
 - Elements travel in chunks: a request on `nextReq` (`chan int`) carries the number of elements wanted (>= 1) and
   is answered by exactly one non-empty `[]orderedData[T]` on `nextData` (any size, in encounter order), or by
   closing `nextData`. A received chunk belongs to the receiver, which may modify it.
+- Read an upstream stage only with `upstream.take(n)` (or `pull`), never with `nextReq` / `nextData` directly: a split
+  source (`split_source.go`, made by `Parallel()` from `Of`, `Range`, `RangeClosed`) has no goroutine and a nil
+  `nextData`; `take` builds its chunk on the reader's goroutine from an atomic range of indexes and checks
+  `fail.shouldStop()` itself. Its `nextReq` exists only so that closing it (`Close`, `finish`) is harmless.
 - The orders of two chunks never interleave: a stage may drop elements from a chunk, cut it, or shift all of its
   orders past those of earlier chunks, but must not merge or split-and-mix chunks. `orderedValues` (ToSlice, the
   reductions) sorts chunks by their first order and relies on this; it falls back to sorting every element.
-- Workers run `gs.serve(handle)`, usually through `transform(newGS, gs.nextData, f)`, which pulls chunks with
+- Workers run `gs.serve(handle)`, usually through `transform(newGS, gs, f)`, which pulls chunks with
   `pull(...)` and sizes them with a `chunkSizer` (time spent in user callbacks). Ask upstream for no more than
   downstream asked for. `handle` sends one chunk or returns false (stage exhausted). The worker that leaves no
   request in flight after exhaustion calls `finish()`, which closes `nextData` and `prevReq`; idle workers absorb

@@ -23,6 +23,10 @@ files. You report findings.
   `nextReq`).
 - Custom stages (`mapMultiImpl`, `flatMapImpl`, `Concat`, and the source in `newSource`) are single goroutines with
   their own close protocol.
+- A split source (`split_source.go`, `Parallel()` on `Of` / `Range` / `RangeClosed`) has no goroutine: readers call
+  `upstream.take(n)`, which claims a range of indexes with an atomic add and builds the chunk on the reader's
+  goroutine. Every read of an upstream stage must go through `take` / `pull`; a direct `<-nextData` on a split
+  source blocks forever (it is nil).
 - Short-circuit / order-sensitive stages (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) use `parallelCount = 1` and
   see arrival order. `ToSlice` / `FindFirst` use `orderedData.order`.
 - Ops call `markConsumed()` (terminal ops `startTerminal()`, which sets `terminalCloseCount = parallelCount`).

@@ -29,7 +29,9 @@ must pass with `GOMAXPROCS=1` and with high values. Use the `test-matrix` skill 
 Two implementations behind the unexported `streamImpl[T]`: `seqStream` (`seq_stream.go`, `iter.Seq`, no goroutines)
 and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). `stream_func.go` type-switches on both.
 `genericStream` stages hand elements over in chunks whose size adapts to the time spent in user callbacks
-(`chunkSizer`): a hand-off between goroutines costs far more than a cheap callback.
+(`chunkSizer`): a hand-off between goroutines costs far more than a cheap callback. A source of known size (`Of`,
+`Range`, `RangeClosed`, the result of a parallel `Sorted`) becomes a split source (`split_source.go`) on `Parallel()`:
+no goroutine, no channel; its readers take ranges of indexes from an atomic counter, like a Java `Spliterator`.
 
 ## Invariants (do not break)
 
