@@ -293,6 +293,11 @@ func TestParallel_CloseAbandonedStream(t *testing.T) {
 			return Iterate(0, func(v int) int { return v + 1 }).Parallel()
 		},
 		"Concat": func() Stream[int] { return Concat(Of(1).Parallel(), Of(2).Parallel()) },
+		// Sorted reads and sorts its input when it is called (on several
+		// goroutines for this size), then feeds a new parallel source.
+		"Parallel.Sorted": func() Stream[int] {
+			return Of(makeShuffledData(20_000)...).Parallel().Sorted(func(a, b int) int { return a - b })
+		},
 	}
 	for name, s := range tests {
 		t.Run(name, func(t *testing.T) {

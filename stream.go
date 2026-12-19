@@ -148,7 +148,8 @@ func (s Stream[T]) Filter(predicate function.Predicate[T]) Stream[T] {
 }
 
 // Sorted returns a stream consisting of the elements of this stream,
-// according to the provided cmp.
+// sorted according to the provided cmp. As in Java, the sort is stable:
+// equal elements keep their encounter order, also in a parallel stream.
 func (s Stream[T]) Sorted(cmp func(a, b T) int) Stream[T] {
 	return s.with(s.impl.Sorted(cmp))
 }

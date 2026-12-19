@@ -646,40 +646,24 @@ func (gs *genericStream[T]) ForEach(action function.Consumer[T]) {
 }
 
 func (gs *genericStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
-	gs.startTerminal()
+	return gs.sorted(func(s []T) { sortStableFunc(s, cmp) }, cmp)
+}
 
-	var dataSlice []T
-
+// sorted collects the elements in encounter order, sorts each of up to
+// parallelCount ranges with sortRange and merges them with cmp, in parallel
+// (parallelSort). Collecting in encounter order rather than arrival order
+// is what keeps the sort stable after Parallel(). Like the sequential Sorted,
+// it reads every element before it can pass on the first one, but it does so
+// now rather than when the terminal operation starts. The result is a
+// parallel stream if gs is one, as in Java.
+func (gs *genericStream[T]) sorted(sortRange func(s []T), cmp func(a, b T) int) streamImpl[T] {
+	values := gs.orderedValues()
 	if !gs.parallel {
-		gs.terminalOp(func(t T) {
-			dataSlice = append(dataSlice, t)
-		})
-	} else {
-		slices := make(chan []T)
-
-		parallelCount := gs.parallelCount
-		for range parallelCount {
-			go func() {
-				var slice []T
-
-				gs.terminalOp(func(t T) {
-					slice = append(slice, t)
-				})
-
-				slices <- slice
-			}()
-		}
-
-		for range parallelCount {
-			slice := <-slices
-			dataSlice = append(dataSlice, slice...)
-		}
+		sortRange(values)
+		return newSeqStream(values...)
 	}
-
-	gs.failure().rethrow()
-
-	slices.SortFunc(dataSlice, cmp)
-	return newSeqStream(dataSlice...)
+	parallelSort(values, gs.parallelCount, sortRange, cmp)
+	return newSeqStream(values...).newSource(true, gs.parallelCount)
 }
 
 func (gs *genericStream[T]) Peek(action function.Consumer[T]) streamImpl[T] {

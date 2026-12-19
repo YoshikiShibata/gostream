@@ -511,28 +511,10 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 		})
 	}
 
-	s := stream.impl.(*genericStream[T])
-	s.markConsumed()
-
-	prevReq := s.nextReq
-	prevData := s.nextData
-
-	var dataSlice []T
-	for {
-		prevReq <- maxChunkSize
-		c, ok := <-prevData
-		if !ok {
-			break
-		}
-		for _, od := range c {
-			dataSlice = append(dataSlice, od.data)
-		}
-	}
-	close(prevReq)
-	s.failure().rethrow()
-
-	slices.SortFunc(dataSlice, cmp.Compare[T])
-	return stream.with(newSeqStream(dataSlice...))
+	// Equal values of an ordered type are indistinguishable, except for
+	// -0.0 and +0.0, so the faster unstable slices.Sort is used.
+	gs := stream.impl.(*genericStream[T])
+	return stream.with(gs.sorted(slices.Sort[[]T], cmp.Compare[T]))
 }
 
 // reduceWithImpl performs a reduction on impl into a value of type U, using

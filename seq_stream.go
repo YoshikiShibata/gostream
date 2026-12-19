@@ -5,7 +5,6 @@ package gostream
 import (
 	"fmt"
 	"iter"
-	"slices"
 	"time"
 
 	"github.com/YoshikiShibata/gostream/function"
@@ -149,7 +148,7 @@ func (s *seqStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
 				data = append(data, v)
 				return true
 			})
-			slices.SortFunc(data, cmp)
+			sortStableFunc(data, cmp)
 			for _, v := range data {
 				if !yield(v) {
 					return
