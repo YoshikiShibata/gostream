@@ -225,6 +225,12 @@ Notes on parallel streams:
   also reduce each chunk in a balanced tree). This matters when combining
   costs more as the values grow, as `big.Int` multiplication does. `Min` and `Max` return
   the first of several equal elements.
+- As in Java, `Sorted` is stable, also after `Parallel()`: equal elements keep
+  their encounter order. A parallel `Sorted` sorts ranges of the elements on
+  several goroutines and merges them, also in parallel, and returns a parallel
+  stream. Like the sequential one, it holds every element in memory, but it
+  reads them when `Sorted` is called rather than when the terminal operation
+  starts.
 - A parallel `FindFirst` stops as soon as the first element arrives if no
   element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,
   `Sequential` since `Parallel()`). In that case `FindFirst` and `FindAny`
