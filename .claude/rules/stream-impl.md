@@ -53,7 +53,8 @@ paths:
   every hand-off much slower.
 - Terminal ops use `terminalOp` / `terminalOpOrderedData` / `terminalOpMatch` (they recover panics and call
   `terminalClose()`), then call `gs.failure().rethrow()` after their goroutines finish. Receive every partial result
-  (`receiveAll`) before running a user combiner on the caller's goroutine.
+  (`receiveAll`, `foldChunks`) before running a user combiner, either on the caller's goroutine or through
+  `combineTree`, which combines in a balanced tree, level by level, and re-raises a combiner's panic on the caller.
 - Order-sensitive or short-circuit ops (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) set
   `newGS.parallelCount = 1; newGS.closeCount = 1`. If an op changes `parallelCount`, set `closeCount` (workers not
   yet exited) to match.

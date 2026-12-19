@@ -108,11 +108,13 @@ func TestParallel_CallbackPanicReachesCaller(t *testing.T) {
 		"ForEach":            func() { src().ForEach(func(v int) { boomAt(v) }) },
 		"ForEach sequential": func() { src().Sequential().ForEach(func(v int) { boomAt(v) }) },
 		"Reduce": func() {
-			src().Reduce(0, func(a, b int) int { boomAt(b); return a + b })
+			// Reduce combines a chunk's elements in a balanced tree, so
+			// panicAt may be the first argument.
+			src().Reduce(0, func(a, b int) int { boomAt(a); boomAt(b); return a + b })
 		},
 		"ReduceToOptional": func() {
-			// panicAt is the first argument when it is the first element a
-			// worker receives.
+			// panicAt is the first argument when it begins a chunk or a
+			// subtree of one.
 			src().ReduceToOptional(func(a, b int) int { boomAt(a); boomAt(b); return a + b })
 		},
 		"Min":       func() { src().Min(func(a, b int) int { boomAt(a); boomAt(b); return a - b }) },

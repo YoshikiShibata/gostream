@@ -902,40 +902,24 @@ func (gs *genericStream[T]) Reduce(
 	accumulator function.BinaryOperator[T],
 ) T {
 	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
-		result := identity
-		for _, v := range chunk {
-			result = accumulator(result, v)
-		}
-		return result
+		return accumulator(identity, reduceTree(chunk, accumulator))
 	})
 	if len(partials) == 0 {
 		return identity
 	}
-	result := partials[0]
-	for _, partial := range partials[1:] {
-		result = accumulator(result, partial)
-	}
-	return result
+	return combineTree(partials, accumulator)
 }
 
 func (gs *genericStream[T]) ReduceToOptional(
 	accumulator function.BinaryOperator[T],
 ) *Optional[T] {
 	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
-		result := chunk[0]
-		for _, v := range chunk[1:] {
-			result = accumulator(result, v)
-		}
-		return result
+		return reduceTree(chunk, accumulator)
 	})
 	if len(partials) == 0 {
 		return OptionalEmpty[T]()
 	}
-	result := partials[0]
-	for _, partial := range partials[1:] {
-		result = accumulator(result, partial)
-	}
-	return OptionalOf(result)
+	return OptionalOf(combineTree(partials, accumulator))
 }
 
 // reduceUnordered is ReduceToOptional for an accumulator that is also
@@ -1012,6 +996,60 @@ func foldChunks[E, A any](values []E, n int, fold func(chunk []E) A) []A {
 	wg.Wait()
 	fail.rethrow()
 	return results
+}
+
+// reduceTreeLeaf is the length below which reduceTree folds from left to
+// right: recursing down to single elements would only add calls.
+const reduceTreeLeaf = 16
+
+// reduceTree reduces values, which must not be empty, by splitting them in
+// halves recursively, on the caller's goroutine. It calls accumulator as many
+// times as a left fold does, but on operands of similar size, which matters
+// when its cost grows with the size of its operands: a left fold combines an
+// ever-growing result with each element in turn. Any bracketing gives the
+// same result, because accumulator must be associative.
+func reduceTree[T any](values []T, accumulator func(a, b T) T) T {
+	if len(values) < reduceTreeLeaf {
+		result := values[0]
+		for _, v := range values[1:] {
+			result = accumulator(result, v)
+		}
+		return result
+	}
+	mid := len(values) / 2
+	return accumulator(reduceTree(values[:mid], accumulator), reduceTree(values[mid:], accumulator))
+}
+
+// combineTree combines partials, which are in encounter order, into one value
+// by combining adjacent pairs level by level, the pairs of a level in parallel.
+// Combining in a balanced tree rather than from left to right matters when the
+// cost of combine grows with the size of its operands (big.Int
+// multiplication, slice concatenation): a left fold combines an ever-growing
+// result with each partial in turn on one goroutine. Any bracketing gives the
+// same result, because combine must be associative. A panic in combine is
+// re-raised on the caller's goroutine after the level's goroutines finish.
+func combineTree[A any](partials []A, combine func(a, b A) A) A {
+	for len(partials) > 2 {
+		next := make([]A, (len(partials)+1)/2)
+		fail := newPipelineFailure()
+		var wg sync.WaitGroup
+		for i := 0; i+1 < len(partials); i += 2 {
+			wg.Go(func() {
+				defer fail.recoverPanic()
+				next[i/2] = combine(partials[i], partials[i+1])
+			})
+		}
+		if len(partials)%2 == 1 {
+			next[len(next)-1] = partials[len(partials)-1]
+		}
+		wg.Wait()
+		fail.rethrow()
+		partials = next
+	}
+	if len(partials) == 2 {
+		return combine(partials[0], partials[1])
+	}
+	return partials[0]
 }
 
 func (gs *genericStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
