@@ -22,6 +22,7 @@ func newSeqStream[T any](data ...T) *seqStream[T] {
 				}
 			}
 		},
+		sized: sliceSource(data),
 	}
 }
 
@@ -46,7 +47,7 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 	newGS := newStage[R](gs)
 	parallelCount := gs.parallelCount
 	for range parallelCount {
-		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[R] {
+		go transform(newGS, gs, func(c []orderedData[T]) []orderedData[R] {
 			mapped := make([]orderedData[R], len(c))
 			for i, od := range c {
 				mapped[i] = orderedData[R]{order: od.order, data: mapper(od.data)}
@@ -152,8 +153,7 @@ func mapMultiImpl[T, R any](
 				return
 			}
 			if len(pending) == 0 {
-				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
-				c, ok := <-gs.nextData
+				c, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
 				if !ok {
 					if len(out) > 0 {
 						nextData <- out // answers the pending request
@@ -337,8 +337,7 @@ func flatMapImpl[T, R any](
 				return
 			}
 			if len(pending) == 0 {
-				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
-				c, ok := <-gs.nextData
+				c, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
 				if !ok {
 					if len(out) > 0 {
 						nextData <- out // answers the pending request
@@ -396,8 +395,7 @@ func flatMapImpl[T, R any](
 				if fail.shouldStop() {
 					return
 				}
-				rgs.nextReq <- n
-				c, ok := <-rgs.nextData
+				c, ok := rgs.take(n)
 				if !ok {
 					break
 				}
@@ -475,7 +473,7 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	// Hashing an interface value whose dynamic type is not comparable
 	// panics; transform recovers it.
 	seen := make(map[T]bool)
-	go transform(gs, s.nextData, func(c []orderedData[T]) []orderedData[T] {
+	go transform(gs, s, func(c []orderedData[T]) []orderedData[T] {
 		kept := c[:0]
 		for _, od := range c {
 			if !seen[od.data] {
@@ -767,8 +765,7 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 				if gs.fail.shouldStop() {
 					return
 				}
-				cur.nextReq <- n
-				c, ok := <-cur.nextData
+				c, ok := cur.take(n)
 				if ok {
 					for i := range c {
 						if !switchedToB && (!seenA || c[i].order > maxOrder) {
@@ -850,6 +847,10 @@ func Sum[T Number](stream Stream[T]) T {
 // endExclusive (exclusive) by an incremental step of 1. The stream is
 // empty if endExclusive is not greater than startInclusive.
 func Range[T Integer](startInclusive, endExclusive T) Stream[T] {
+	var n uint64
+	if startInclusive < endExclusive {
+		n = uint64(endExclusive) - uint64(startInclusive)
+	}
 	return Stream[T]{impl: &seqStream[T]{
 		seq: func(yield func(T) bool) {
 			for v := startInclusive; v < endExclusive; v++ {
@@ -858,6 +859,7 @@ func Range[T Integer](startInclusive, endExclusive T) Stream[T] {
 				}
 			}
 		},
+		sized: rangeSource(startInclusive, n),
 	}}
 }
 
@@ -866,7 +868,17 @@ func Range[T Integer](startInclusive, endExclusive T) Stream[T] {
 // empty if endInclusive is less than startInclusive. It stops at
 // endInclusive even if that is the largest value of T.
 func RangeClosed[T Integer](startInclusive, endInclusive T) Stream[T] {
+	var sized sizedSource[T]
+	if startInclusive <= endInclusive {
+		// n is 0 when the range covers every uint64: it does not fit.
+		if n := uint64(endInclusive) - uint64(startInclusive) + 1; n != 0 {
+			sized = rangeSource(startInclusive, n)
+		}
+	} else {
+		sized = rangeSource(startInclusive, 0)
+	}
 	return Stream[T]{impl: &seqStream[T]{
+		sized: sized,
 		seq: func(yield func(T) bool) {
 			if endInclusive < startInclusive {
 				return

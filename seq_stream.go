@@ -14,6 +14,12 @@ import (
 // It avoids channel and goroutine overhead for sequential operations.
 type seqStream[T any] struct {
 	seq iter.Seq[T]
+
+	// sized is ok for the sources whose size is known (Of, Range,
+	// RangeClosed), and only for them: every operation returns a seqStream
+	// without it. Parallel() then splits the source instead of feeding it
+	// from one goroutine.
+	sized sizedSource[T]
 }
 
 func (s *seqStream[T]) Close() {}
@@ -23,10 +29,19 @@ func (s *seqStream[T]) Sequential() streamImpl[T] { return s }
 func (s *seqStream[T]) IsParallel() bool { return false }
 
 func (s *seqStream[T]) Parallel() streamImpl[T] {
-	// Directly create a parallel genericStream from the iter.Seq source.
-	// This eliminates the intermediate drain goroutines that
-	// genericStream.Parallel() would otherwise create.
-	return s.newSource(true, goMaxProcs)
+	return s.parallelStream(goMaxProcs)
+}
+
+// parallelStream returns a parallel genericStream with parallelCount
+// workers per stage that reads s: a split source if the size of s is
+// known, otherwise a source goroutine that iterates s. Either way there are
+// no intermediate drain goroutines, which genericStream.Parallel() would
+// create.
+func (s *seqStream[T]) parallelStream(parallelCount int) *genericStream[T] {
+	if s.sized.ok {
+		return newSplitStream(s.sized, parallelCount)
+	}
+	return s.newSource(true, parallelCount)
 }
 
 // toGenericStream converts a seqStream to a non-parallel channel-based
