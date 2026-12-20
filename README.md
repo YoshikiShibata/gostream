@@ -218,9 +218,11 @@ Notes on parallel streams:
 - A parallel stream made from a source of known size (`Of`, `Range`,
   `RangeClosed`) splits it, as a Java `Spliterator` does: each goroutine of
   the first stage takes the next range of elements itself, with no goroutine
-  feeding them. Make the stream parallel right after creating it
-  (`Of(...).Parallel().Map(...)`, not `Of(...).Map(...).Parallel()`) to
-  benefit from it.
+  feeding them. `Map`, `Filter` and `Peek` after it run on those same
+  goroutines, as in Java, rather than on goroutines of their own: a short
+  stream then costs little more than its terminal operation. Make the stream
+  parallel right after creating it (`Of(...).Parallel().Map(...)`, not
+  `Of(...).Map(...).Parallel()`) to benefit from it.
 - As in Java, the reductions (`Reduce`, `ReduceToOptional`, `ReduceWith`,
   `Collect` and the collectors) give the same result as a sequential stream
   for any associative function, such as string concatenation: they combine

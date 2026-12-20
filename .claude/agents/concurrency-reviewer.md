@@ -27,6 +27,9 @@ files. You report findings.
   `upstream.take(n)`, which claims a range of indexes with an atomic add and builds the chunk on the reader's
   goroutine. Every read of an upstream stage must go through `take` / `pull`; a direct `<-nextData` on a split
   source blocks forever (it is nil).
+- `Map`, `Filter` and `Peek` on a local stage (a split source or a fused stage) are fused (`fuse`): no goroutine;
+  `take` runs the upstream `take` and the callback on the reader's goroutine. Check that every reader of a stage
+  recovers panics (or uses `takeRecovering`), and that fused callbacks never run after the terminal op returns.
 - Short-circuit / order-sensitive stages (`Limit`, `Skip`, `TakeWhile`, `DropWhile`) use `parallelCount = 1` and
   see arrival order. `ToSlice` / `FindFirst` use `orderedData.order`.
 - Ops call `markConsumed()` (terminal ops `startTerminal()`, which sets `terminalCloseCount = parallelCount`).
