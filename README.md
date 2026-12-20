@@ -237,11 +237,18 @@ Notes on parallel streams:
   stream. Like the sequential one, it holds every element in memory, but it
   reads them when `Sorted` is called rather than when the terminal operation
   starts.
+- A parallel `Distinct` keeps the first occurrence of each element in
+  encounter order, as the sequential one does. As Java does for an ordered
+  stream, it reads every element when `Distinct` is called, removes the
+  duplicates on several goroutines and returns a parallel stream. So, unlike
+  the sequential `Distinct`, it does not end on an infinite stream: `Limit` it
+  first.
 - A parallel `FindFirst` stops as soon as the first element arrives if no
   element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,
-  `Sequential` since `Parallel()`). In that case `FindFirst` and `FindAny`
-  keep a single request in flight, so their mappers do not run concurrently.
-  After a `Filter`, `Distinct`, `Limit`, ... it cannot know which element
+  `Sequential` since `Parallel()` or a parallel `Sorted` or `Distinct`). In
+  that case `FindFirst` and `FindAny` keep a single request in flight, so
+  their mappers do not run concurrently.
+  After a `Filter`, `Limit`, `Skip`, ... it cannot know which element
   comes first until it has seen all of them, so it
   consumes the whole stream: use `FindAny` when any element will do, and
   `Limit` an infinite stream first.

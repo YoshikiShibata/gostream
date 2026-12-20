@@ -730,8 +730,10 @@ func TestParallel_ShortCircuitStopsSearchingWorkers(t *testing.T) {
 				}
 			}).Parallel().FindAny())
 		},
-		"through Distinct": func(t *testing.T) {
-			want5(t, Distinct(naturals().Parallel().Filter(is5)).Parallel().FindAny())
+		// A parallel Distinct reads every element first, as Java's does for
+		// an ordered stream, so its input must be finite.
+		"through Limit and Distinct": func(t *testing.T) {
+			want5(t, Distinct(naturals().Parallel().Filter(is5).Limit(1)).Parallel().FindAny())
 		},
 		"through Sequential": func(t *testing.T) {
 			want5(t, naturals().Parallel().Filter(is5).Sequential().Parallel().FindAny())

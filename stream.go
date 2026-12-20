@@ -295,7 +295,7 @@ func (s Stream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 // FindFirst returns an Optional describing the first element of this
 // stream or an empty Optional if the stream is empty. On a parallel stream
 // on which an element may have been dropped since Parallel (by Filter,
-// Distinct, Limit, ...), the first element in encounter order can only be
+// Limit, Skip, ...), the first element in encounter order can only be
 // known after every element has been seen, so FindFirst consumes the whole
 // stream; use FindAny if any element will do.
 func (s Stream[T]) FindFirst() *Optional[T] { return s.impl.FindFirst() }
