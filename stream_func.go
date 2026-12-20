@@ -44,18 +44,13 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 	gs := impl.(*genericStream[T])
 	gs.markConsumed()
 
-	newGS := newStage[R](gs)
-	parallelCount := gs.parallelCount
-	for range parallelCount {
-		go transform(newGS, gs, func(c []orderedData[T]) []orderedData[R] {
-			mapped := make([]orderedData[R], len(c))
-			for i, od := range c {
-				mapped[i] = orderedData[R]{order: od.order, data: mapper(od.data)}
-			}
-			return mapped
-		})
-	}
-	return newGS
+	return transformStage(gs, true, func(c []orderedData[T]) []orderedData[R] {
+		mapped := make([]orderedData[R], len(c))
+		for i, od := range c {
+			mapped[i] = orderedData[R]{order: od.order, data: mapper(od.data)}
+		}
+		return mapped
+	})
 }
 
 // mapMultiImpl applies mapper to each element of impl. The mapper emits
@@ -153,7 +148,7 @@ func mapMultiImpl[T, R any](
 				return
 			}
 			if len(pending) == 0 {
-				c, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
+				c, _, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
 				if !ok {
 					if len(out) > 0 {
 						nextData <- out // answers the pending request
@@ -337,7 +332,7 @@ func flatMapImpl[T, R any](
 				return
 			}
 			if len(pending) == 0 {
-				c, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
+				c, _, ok := gs.take(upstreamRequest(want-len(out), inputs, outputs))
 				if !ok {
 					if len(out) > 0 {
 						nextData <- out // answers the pending request
@@ -395,7 +390,7 @@ func flatMapImpl[T, R any](
 				if fail.shouldStop() {
 					return
 				}
-				c, ok := rgs.take(n)
+				c, _, ok := rgs.take(n)
 				if !ok {
 					break
 				}
@@ -781,7 +776,7 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 				if gs.fail.shouldStop() {
 					return
 				}
-				c, ok := cur.take(n)
+				c, ok := cur.takeRecovering(n)
 				if ok {
 					for i := range c {
 						if !switchedToB && (!seenA || c[i].order > maxOrder) {

@@ -41,7 +41,8 @@ func rangeSource[T Integer](start T, n uint64) sizedSource[T] {
 
 // splitSource is the source stage of a parallel stream made from a
 // sizedSource. It runs no goroutine and has no channel: the goroutines that
-// read it (the workers of the next stage or of the terminal operation) take
+// read it (the workers of the next stage, of a custom stage or of the
+// terminal operation, which also run the stages fused after it) take
 // the next range of indexes from an atomic counter and build the chunk
 // themselves (see genericStream.take), as a Java Spliterator hands each
 // thread a part of an array. This saves the source goroutine, which handles

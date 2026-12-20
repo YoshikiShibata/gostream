@@ -34,9 +34,11 @@ paths:
 ## genericStream patterns
 - Validate arguments before `gs.markConsumed()`: `Close()` does nothing on a consumed stage, so a panic after it leaks
   the pipeline.
-- Each intermediate op then calls `gs.markConsumed()`, builds `newGS := newGenericStream(gs)`, and starts workers
-  (`for range newGS.parallelCount { go transform(newGS, gs, f) }`). An op that may return the receiver itself (e.g.
-  `Parallel` on a parallel stage) calls `gs.checkNotConsumed()` instead.
+- Each intermediate op then calls `gs.markConsumed()`. A stateless op that maps each chunk on its own (`Map`,
+  `Filter`, `Peek`) returns `transformStage(gs, gapless, f)`: a fused stage if `gs.isLocal()`, otherwise a stage of
+  `parallelCount` workers (`go transform(newGS, gs, f)`). Other ops build `newGS := newGenericStream(gs)` and start
+  their own workers. An op that may return the receiver itself (e.g. `Parallel` on a parallel stage) calls
+  `gs.checkNotConsumed()` instead.
 - Each terminal op starts with `gs.startTerminal()`, which sets `terminalCloseCount = parallelCount`, and must run
   exactly `parallelCount` goroutines that each call a `terminalOp*` helper (which calls `terminalClose()` once).
 - Elements travel in chunks: a request on `nextReq` (`chan int`) carries the number of elements wanted (>= 1) and
@@ -46,6 +48,12 @@ paths:
   source (`split_source.go`, made by `Parallel()` from `Of`, `Range`, `RangeClosed`) has no goroutine and a nil
   `nextData`; `take` builds its chunk on the reader's goroutine from an atomic range of indexes and checks
   `fail.shouldStop()` itself. Its `nextReq` exists only so that closing it (`Close`, `finish`) is harmless.
+- A fused stage (`fuse`, on a local stage: a split source or another fused stage) has no goroutine either: `take`
+  calls its upstream's `take` and its callback on the reader's goroutine. So every reader of a stage must recover
+  panics into the pipeline (`serve`, `terminalChunkLoop`, the custom stages; `takeRecovering` for a reader that runs
+  no user code, like `Concat`). `take` also returns how many elements it claimed from the split source: a reader of
+  a local stage times `take` and its callbacks together per claimed element (`chunkTimer`), since the fused callbacks
+  run inside `take`. Only stateless ops that keep each chunk's orders may be fused.
 - The orders of two chunks never interleave: a stage may drop elements from a chunk, cut it, or shift all of its
   orders past those of earlier chunks, but must not merge or split-and-mix chunks. `orderedValues` (ToSlice, the
   reductions) sorts chunks by their first order and relies on this; it falls back to sorting every element.

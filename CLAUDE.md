@@ -32,7 +32,9 @@ and `genericStream` (`generic.go`, a channel pipeline used after `Parallel()`). 
 (`chunkSizer`): a hand-off between goroutines costs far more than a cheap callback. A source of known size (`Of`,
 `Range`, `RangeClosed`, the result of a parallel `Sorted` or `Distinct`) becomes a split source (`split_source.go`)
 on `Parallel()`: no goroutine, no channel; its readers take ranges of indexes from an atomic counter, like a Java
-`Spliterator`. A parallel `Sorted` or `Distinct` is a barrier: it reads every element when it is called.
+`Spliterator`. `Map`, `Filter` and `Peek` on a split source, or on a stage fused into one, are fused (`fuse`): no
+goroutine either; their readers run the callbacks in `take`, so a chain of them runs on the terminal's goroutines, as
+in Java. A parallel `Sorted` or `Distinct` is a barrier: it reads every element when it is called.
 
 ## Invariants (do not break)
 
