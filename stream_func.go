@@ -440,7 +440,12 @@ func Of[T any](data ...T) Stream[T] {
 }
 
 // Distinct returns a stream consisting of the distinct elements
-// (according to ==) of this stream.
+// (according to ==) of this stream. Of duplicated elements, the element
+// appearing first in the encounter order is preserved.
+//
+// After Parallel, as in Java for an ordered stream, it reads every element
+// when it is called, so the stream must be finite. It then removes the
+// duplicates on several goroutines and returns a parallel stream.
 func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		upstream := ss.seq
@@ -459,6 +464,17 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	}
 
 	s := stream.impl.(*genericStream[T])
+	if s.parallel {
+		// As Java does for an ordered parallel stream, collect every
+		// element in encounter order, then keep the first occurrence of
+		// each value, in parallel. A stage that passed on elements as
+		// they arrived would have to keep a single request in flight to
+		// keep the first occurrence, which serialized the whole pipeline
+		// before it. Like the parallel Sorted, it reads its input now,
+		// and the result is a parallel stream.
+		values := parallelDistinct(s.orderedValues(), s.parallelCount)
+		return stream.with(newSeqStream(values...).parallelStream(s.parallelCount))
+	}
 	s.markConsumed()
 
 	gs := &genericStream[T]{
